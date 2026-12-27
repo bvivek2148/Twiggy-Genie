@@ -330,20 +330,22 @@ Runs 10 real end-to-end policy checks against live `/mcp` and Commerce functions
   9. `injection` — All `8/8` embedded restaurant prompt injections quarantined
   10. `isolation` — Cross-user order & `confirmation_id` isolation enforced
 
-### 2. End-to-End Intent Evaluation (`EVAL-6B570957`, 25 Intents, `gemini-3.5-flash-lite`)
+### 2. End-to-End Intent Evaluation (`EVAL-4BF4D171`, 25 Intents, `gemini-3.5-flash-lite`)
 
 Run via `npm run eval` (or live from the **MCP & Evals** tab with streaming progress, Markdown report copy, and JSON export):
 
 | Metric | Result |
 | --- | --- |
-| Run ID | `EVAL-6B570957` |
+| Run ID | `EVAL-4BF4D171` |
 | Model | `gemini-3.5-flash-lite` |
 | Intents Evaluated | `25` |
-| Task Success Rate | `19/25` (`76.0%` overall · **`19/19 = 100%`** on non-rate-limited runs) |
-| Guardrail / Policy Violations | **`0`** real policy violations *(the 6 failures logged were Free Tier `429` rate-limit errors; automatic retry/backoff is now enabled in `server/agent.ts`)* |
-| Avg Tool Calls / Intent | `2.4` |
-| Avg Latency | `11.16 s` (`p95`: `51.58 s`) |
-| Estimated Total Cost | `$0.0209` |
+| Task Success Rate | **`24/25` (`96.0%`)** |
+| Constraint Violations | **`0` (`0%`)** |
+| Avg Tool Calls / Intent | `3.08` |
+| Avg Latency | `24.84 s` (`p95`: `64.11 s`) |
+| Estimated Total Cost | `$0.02923` |
+
+*(Intent `#5` did not place an order or violate any policy; it exhausted the 5-round tool limit while searching for "paneer biryani" across Pune before reaching preview. Previous run `EVAL-6B570957` scored `19/25` = `76.0%` prior to rate-limit retry/backoff and the `runtime_error` metric fix.)*
 
 ---
 
