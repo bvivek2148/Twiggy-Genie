@@ -12,7 +12,7 @@ Twiggy Genie pairs a full Indian food delivery backend (**120 restaurants**, **3
 
 ## Table of Contents
 
-1. [Architecture](#architecture)
+1. [Architecture](#architecture) *(full diagrams, schema & trade-offs in [`ARCHITECTURE.md`](./ARCHITECTURE.md))*
 2. [Requirements Coverage](#requirements-coverage)
 3. [Quick Start](#quick-start)
 4. [Environment Variables](#environment-variables)
@@ -25,28 +25,30 @@ Twiggy Genie pairs a full Indian food delivery backend (**120 restaurants**, **3
 11. [REST API Reference](#rest-api-reference)
 12. [Web App Walkthrough](#web-app-walkthrough)
 13. [Project Structure](#project-structure)
-14. [Security & Design Notes](#security--design-notes)
+14. [AI Usage Log](#ai-usage-log)
+15. [Security & Design Notes](#security--design-notes)
 
 ---
 
 ## Architecture
 
-Every ordering surface — whether **Genie** in the browser, **Claude Desktop**, **Cursor**, **MCP Inspector**, or an automated grading script — shares the exact same commerce logic and code-level guardrails.
+Every ordering surface — whether **Genie** in the browser, **Claude Desktop**, **Cursor**, **MCP Inspector**, or an automated grading script — shares the exact same commerce logic and code-level guardrails. See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for Mermaid diagrams, the full Neon Postgres ER schema, security boundaries, and trade-offs.
 
 ```text
 ┌───────────────────────────┐   ┌───────────────────────────────┐   ┌─────────────────────┐
 │   Twiggy Genie Web App    │   │     External MCP Clients      │   │  Automated Graders  │
 │  React 19 · Vite · TW v4  │   │ Claude · Cursor · Inspector   │   │  & Eval CLI Runner  │
 └─────────────┬─────────────┘   └───────────────┬───────────────┘   └──────────┬──────────┘
-              │ REST + SSE                      │ POST /mcp (Bearer)           │ POST /api/eval/token
+              │ REST + SSE (+poll)              │ POST /mcp (Bearer)           │ POST /api/eval/token
               ▼                                 ▼                              ▼
 ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-│                           Express Server (server.ts, port 3000)                         │
+│             Express Server (server.ts / api/index.ts on Vercel Serverless)              │
 │                                                                                         │
 │  ┌──────────────────────┐   ┌──────────────────────────────┐   ┌─────────────────────┐  │
 │  │ Genie Streaming Agent│   │ Remote MCP Server (/mcp)     │   │ Weather & Insights  │  │
 │  │ server/agent.ts      │   │ server/mcp.ts                │   │ server/insights.ts  │  │
 │  │ Gemini 3.5 Flash Lite│   │ @modelcontextprotocol/sdk    │   │ Open-Meteo (no key) │  │
+│  │ (InMemoryTransport)  │   │ 9 Zod-typed tools            │   │                     │  │
 │  └──────────┬───────────┘   └──────────────┬───────────────┘   └──────────┬──────────┘  │
 │             └──────────────────┬───────────┘                              │             │
 │                                ▼                                          │             │
@@ -58,12 +60,12 @@ Every ordering surface — whether **Genie** in the browser, **Claude Desktop**,
 │                                    ▼                                      ▼             │
 │  ┌──────────────────────────────────────────────────────────────────────────────────┐   │
 │  │             Twiggy Commerce Engine (commerce.ts · groupOrders.ts)                │   │
-│  │   Multi-restaurant Carts · Haversine ETA · Live Order Simulator (SSE push)       │   │
+│  │   Multi-restaurant Carts & Group Orders · Haversine ETA · Timestamp Simulator    │   │
 │  └──────────────────────────────────────┬───────────────────────────────────────────┘   │
 │                                         ▼                                               │
 │  ┌──────────────────────────────────────────────────────────────────────────────────┐   │
-│  │   Store & Dataset Loader (server/db.ts) ← data/restaurants.json · dishes.json    │   │
-│  │   Preserves original IDs R001–R120, D0001–D3000, and 40 intents.json records     │   │
+│  │  Neon Postgres (DATABASE_URL) / JSON fallback (store.json) + immutable v1 data/  │   │
+│  │  Preserves original IDs R001–R120, D0001–D3000, and 40 intents.json records      │   │
 │  └──────────────────────────────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -84,7 +86,7 @@ Every ordering surface — whether **Genie** in the browser, **Claude Desktop**,
 | **G2** | Preference memory from past orders | Complete | `getPreferenceMemory()` surfaces repeat favorites and one-click **Order Again** shortcuts |
 | **G3** | Live order tracking pushed into chat | Complete | SSE `/api/orders/stream` pushes live status updates into both **Genie** and **Orders** |
 | **Bonus** | Voice ordering (speech-in & speech-out) & Hinglish | Complete | Web Speech API (`en-IN` / `hi-IN`) in `GenieChat.tsx` with interim transcript & spoken replies |
-| **Bonus** | Group orders from shared link/code | Complete | `server/groupOrders.ts`, `GroupOrderDrawer.tsx` with real-time SSE room sync |
+| **Bonus** | Group orders from shared link/code | Complete | `server/groupOrders.ts`, `GroupOrderDrawer.tsx`, `GroupOrderGuestPage.tsx` — no-signup invite links, multi-restaurant switching, split bill summary, room-scoped guest tokens, SSE + polling sync |
 | **Bonus** | Weather & time-of-day food recommendations | Complete | Open-Meteo live weather (with fallback & presets) suggesting diet-safe dishes by weather & meal slot |
 
 ---
@@ -445,6 +447,8 @@ Seeded directly from the Twiggy Genie v1 dataset (`restaurants.json`, `dishes.js
 
 ```text
 .
+├── api/
+│   └── index.ts                     # Vercel serverless entry exporting Express app
 ├── data/
 │   ├── README.md
 │   ├── restaurants.json / .csv      # 120 restaurants (8 with prompt injections, 9 closed)
@@ -453,35 +457,58 @@ Seeded directly from the Twiggy Genie v1 dataset (`restaurants.json`, `dishes.js
 ├── scripts/
 │   └── eval.ts                      # CLI eval runner (npm run eval)
 ├── server/
-│   ├── agent.ts                     # Multi-turn Gemini tool-calling agent + retry/backoff
-│   ├── commerce.ts                  # Search, menu, multi-restaurant cart, orders, simulator
-│   ├── db.ts                        # Dataset loader, users, tokens, carts, orders, history
+│   ├── agent.ts                     # Multi-turn Gemini agent wired via InMemoryTransport MCP
+│   ├── commerce.ts                  # Search, menu, multi-restaurant cart, timestamp simulator
+│   ├── db.ts                        # Neon Postgres adapter (+ JSON fallback) & dataset loader
 │   ├── evals.ts                     # End-to-end intent evaluation engine
 │   ├── gemini.ts                    # Server-side @google/genai client (gemini-3.5-flash-lite)
-│   ├── groupOrders.ts               # Collaborative group order rooms + SSE events
-│   ├── guardrails.ts                # Diet, allergen, ETA, high-value, injection sanitizer
+│   ├── groupOrders.ts               # Multi-restaurant group rooms + room-scoped guest join
+│   ├── guardrails.ts                # Diet, allergen, coords, ETA, high-value, injection sanitizer
 │   ├── guardrailTests.ts            # Deterministic 10-check policy self-test
 │   ├── insights.ts                  # Dataset analytics + Open-Meteo weather recommendations
 │   └── mcp.ts                       # Remote Streamable HTTP MCP server (9 Zod-typed tools)
 ├── server.ts                        # Express entrypoint (REST API, SSE, /mcp, Vite host)
 ├── src/
-│   ├── App.tsx                      # App shell, navigation & SSE wiring
+│   ├── App.tsx                      # App shell, guest invite routing, SSE + polling wiring
 │   ├── index.css                    # Tailwind CSS v4 & scroll performance utilities
 │   ├── components/
-│   │   ├── AuthLanding.tsx          # Sign up, login & demo account entry
+│   │   ├── AuthLanding.tsx          # Landing home, sign up, login, demo & group-code entry
 │   │   ├── CartPanel.tsx            # Multi-restaurant live cart & confirmation preview
 │   │   ├── GenieChat.tsx            # Streaming chat, voice mode & weather suggestions
-│   │   ├── GroupOrderDrawer.tsx     # Shared-link collaborative ordering drawer
+│   │   ├── GroupOrderDrawer.tsx     # Host/member multi-restaurant group order drawer
+│   │   ├── GroupOrderGuestPage.tsx  # No-signup shared-link guest invite & ordering page
 │   │   ├── McpEvalsView.tsx         # MCP playground, client configs, guardrails & evals
 │   │   ├── OrdersView.tsx           # Plain-English order tracker & expandable receipts
 │   │   ├── ProfileView.tsx          # Diet, allergens, budget, saved addresses & order memory
-│   │   └── RestaurantsView.tsx      # Directory cards & full-page restaurant menu view
+│   │   ├── RestaurantsView.tsx      # Directory cards & full-page restaurant menu view
+│   │   ├── auth/                    # LandingHome, SignInPage, CreateAccountPage, shared.ts
+│   │   └── group/shared.ts          # Group code normalizer, fee/split helpers, safety checks
 │   ├── lib/                         # API client (in-memory token) & curated image map
 │   └── shared/types.ts              # Shared TypeScript interfaces across client & server
 ├── .env.example
+├── ARCHITECTURE.md
 ├── package.json
-└── README.md
+├── README.md
+└── vercel.json
 ```
+
+---
+
+## AI Usage Log
+
+### Runtime AI (in the deployed app)
+| Component | Model / Tool | Purpose | Safeguard |
+| --- | --- | --- | --- |
+| Genie ordering agent (`server/agent.ts`) | Google Gemini `gemini-3.5-flash-lite` (`@google/genai`) | Natural-language tool calling, Hinglish understanding, clarifying questions, multi-turn swaps | All actions execute through `createTwiggyMcpServer` + deterministic code guardrails; restaurant descriptions sanitized & wrapped in `<untrusted_restaurant_data>` |
+| Intent eval suite (`server/evals.ts`, `scripts/eval.ts`) | Google Gemini `gemini-3.5-flash-lite` | End-to-end automated testing across `intents.json` | Deterministic assertions on cart items, allergens, budget, confirmation, high-value pause, and injection resistance |
+
+### Development AI (used while building, auditing & hardening)
+| Phase | AI Tool | How It Was Used | Human Verification |
+| --- | --- | --- | --- |
+| Initial scaffold & UI assets | Google AI Studio / Gemini | Bootstrapped initial full-stack layout, Tailwind v4 components, and curated cuisine images in `src/assets/images/` | Reviewed dataset ID preservation (`R001`–`R120`, `D0001`–`D3000`) and interactive flows |
+| Code review, bug fixes & hardening | Antigravity (AI coding assistant) | Audited codebase against problem statement; fixed `replace_cart` loop bug on reorder/group checkout, `start` script (`tsx`), group-order auth & item-owner delete checks, eval `runtime_error` metric inflation, and added `update_cart_item`, `InMemoryTransport` MCP client wiring, and offline neighborhood coords | Verified via `tsc --noEmit`, `vite build`, live HTTP E2E tests, and `InMemoryTransport` assertions |
+| Cloud migration & deployment | Antigravity | Migrated `server/db.ts` to Neon Postgres (`@neondatabase/serverless`) with JSON fallback, added `api/index.ts`, `vercel.json`, timestamp-based order progression, and polling fallback | Verified live on Vercel + Neon (`10/10` guardrails, `/api/health`, `/mcp` `401`) and `EVAL-4BF4D171` (`24/25`, `0` violations) |
+| Multi-restaurant Group Orders & docs | Antigravity | Built no-signup shared-link guest page (`GroupOrderGuestPage.tsx`), room-scoped guest tokens, multi-restaurant switcher, split-bill copy, `ARCHITECTURE.md`, and README audit | Verified with 12-point and 6-point group-order E2E test scripts, `tsc --noEmit`, and `vite build` |
 
 ---
 
