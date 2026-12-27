@@ -48,7 +48,8 @@ function recalc(room: GroupOrderRoom): GroupOrderRoom {
 export async function createGroupOrderRoom(
   host: UserProfile,
   restaurantId: string,
-  note?: string
+  note?: string,
+  allowMultipleRestaurants = true
 ): Promise<GroupOrderRoom> {
   const restaurant = restaurantsById.get(restaurantId.trim().toUpperCase());
   if (!restaurant) {
@@ -69,6 +70,7 @@ export async function createGroupOrderRoom(
     city: restaurant.city,
     cuisine: restaurant.cuisine,
     ...(cleanNote ? { note: cleanNote } : {}),
+    allow_multiple_restaurants: allowMultipleRestaurants,
     status: 'OPEN',
     participants: [
       {
@@ -105,6 +107,7 @@ export async function getGroupOrderInvitePreview(codeRaw: string): Promise<Group
     city: room.city,
     cuisine: room.cuisine ?? restaurant?.cuisine ?? 'Indian',
     note: room.note,
+    allow_multiple_restaurants: room.allow_multiple_restaurants ?? true,
     status: room.status,
     is_open: Boolean(restaurant?.is_open),
     participant_count: room.participants.length,
@@ -206,13 +209,23 @@ export async function addItemToGroupOrder(
 
   const dish = dishesById.get(input.dish_id);
   if (!dish) throw new Error(`Dish "${input.dish_id}" was not found.`);
-  if (dish.restaurant_id !== room.restaurant_id) {
-    throw new Error(`Dish "${dish.name}" is not from ${room.restaurant_name}.`);
+
+  const allowMulti = room.allow_multiple_restaurants ?? true;
+  if (!allowMulti && dish.restaurant_id !== room.restaurant_id) {
+    throw new Error(`This group order is locked to dishes from ${room.restaurant_name} only.`);
   }
 
-  const restaurant = restaurantsById.get(room.restaurant_id);
-  if (!restaurant || !restaurant.is_open) {
-    throw new Error(`GUARDRAIL_BLOCKED: "${room.restaurant_name}" is currently closed.`);
+  const restaurant = restaurantsById.get(dish.restaurant_id);
+  if (!restaurant) {
+    throw new Error(`Restaurant "${dish.restaurant_id}" was not found.`);
+  }
+  if (restaurant.city.toLowerCase() !== room.city.toLowerCase()) {
+    throw new Error(
+      `GUARDRAIL_BLOCKED: "${restaurant.name}" is in ${restaurant.city}, but this group order delivers in ${room.city}.`
+    );
+  }
+  if (!restaurant.is_open) {
+    throw new Error(`GUARDRAIL_BLOCKED: "${restaurant.name}" is currently closed.`);
   }
 
   const pName = actor.is_group_guest
@@ -261,6 +274,8 @@ export async function addItemToGroupOrder(
       id: `gi_${crypto.randomBytes(4).toString('hex')}`,
       participant_name: pName,
       added_by_user_id: actor.id,
+      restaurant_id: restaurant.id,
+      restaurant_name: restaurant.name,
       dish_id: dish.id,
       dish_name: dish.name,
       quantity: qty,
@@ -376,6 +391,11 @@ export async function importGroupOrderToHostCart(host: UserProfile, codeRaw: str
   for (const [dishId, qty] of agg.entries()) {
     const dish = dishesById.get(dishId);
     if (!dish) continue;
+    const rest = restaurantsById.get(dish.restaurant_id);
+    if (!rest || !rest.is_open) {
+      skipped.push(`${dish.name} (${rest?.name ?? dish.restaurant_id} is closed)`);
+      continue;
+    }
     const safety = getDishSafetyReport(host.diet, host.allergens, dish);
     if (!safety.safe) {
       skipped.push(`${dish.name} (${safety.reasons[0]})`);

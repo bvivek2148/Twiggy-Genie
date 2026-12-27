@@ -726,12 +726,16 @@ app.post(
   asyncHandler(async (req, res) => {
     const restaurantId = typeof req.body?.restaurant_id === 'string' ? req.body.restaurant_id : '';
     const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+    const allowMultiple =
+      typeof req.body?.allow_multiple_restaurants === 'boolean'
+        ? req.body.allow_multiple_restaurants
+        : true;
     if (!restaurantId) {
       res.status(400).json({ error: 'restaurant_id is required.' });
       return;
     }
     try {
-      const room = await createGroupOrderRoom(req.user!, restaurantId, note);
+      const room = await createGroupOrderRoom(req.user!, restaurantId, note, allowMultiple);
       res.status(201).json({ room });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

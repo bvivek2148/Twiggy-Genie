@@ -240,6 +240,8 @@ export interface GroupOrderItem {
   id: string;
   participant_name: string;
   added_by_user_id?: string;
+  restaurant_id?: string;
+  restaurant_name?: string;
   dish_id: string;
   dish_name: string;
   quantity: number;
@@ -262,6 +264,7 @@ export interface GroupOrderRoom {
   city: string;
   cuisine?: string;
   note?: string;
+  allow_multiple_restaurants?: boolean;
   status: 'OPEN' | 'CHECKED_OUT' | 'CLOSED';
   participants: GroupOrderParticipant[];
   items: GroupOrderItem[];
@@ -279,6 +282,7 @@ export interface GroupOrderInvitePreview {
   city: string;
   cuisine: string;
   note?: string;
+  allow_multiple_restaurants?: boolean;
   status: GroupOrderRoom['status'];
   is_open: boolean;
   participant_count: number;

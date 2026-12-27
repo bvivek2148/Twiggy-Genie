@@ -6,9 +6,11 @@ import {
   Lock,
   Minus,
   Plus,
+  ReceiptText,
   Search,
   Share2,
   ShieldCheck,
+  Store,
   Trash2,
   Unlock,
   Users,
@@ -26,9 +28,13 @@ import type {
 import {
   buildGroupShareUrl,
   buildInviteMessage,
+  buildSplitSummaryText,
   checkDishSafetyForParticipant,
+  countUniqueRestaurants,
   estimateGroupFees,
+  FREE_DELIVERY_THRESHOLD,
   groupItemsByParticipant,
+  groupItemsByRestaurant,
   normalizeClientGroupCode,
   statusMeta,
 } from './group/shared';
@@ -77,21 +83,26 @@ export function GroupOrderDrawer({
   const [restSearch, setRestSearch] = useState('');
   const [restaurants, setRestaurants] = useState<RestaurantView[]>([]);
   const [restaurantId, setRestaurantId] = useState(initialRestaurantId ?? '');
+  const [allowMultiple, setAllowMultiple] = useState(true);
   const [roomNote, setRoomNote] = useState('');
 
-  // Active room menu & participant state
+  // Active room menu & multi-restaurant switcher
+  const [roomCityRestaurants, setRoomCityRestaurants] = useState<RestaurantView[]>([]);
+  const [browseRestId, setBrowseRestId] = useState('');
+  const [browseRestSearch, setBrowseRestSearch] = useState('');
   const [dishes, setDishes] = useState<DishView[]>([]);
+  const [dishesLoading, setDishesLoading] = useState(false);
   const [dishSearch, setDishSearch] = useState('');
   const [dishFilter, setDishFilter] = useState<'safe' | 'all' | 'jain'>('safe');
   const [friendName, setFriendName] = useState(user.name);
   const [friendDiet, setFriendDiet] = useState<string>(user.diet);
   const [friendAllergens, setFriendAllergens] = useState<string[]>(user.allergens);
-  const [viewMode, setViewMode] = useState<'person' | 'all'>('person');
+  const [viewMode, setViewMode] = useState<'person' | 'spot' | 'all'>('person');
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<'code' | 'link' | 'msg' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'code' | 'link' | 'msg' | 'split' | null>(null);
 
   const refreshRooms = () => {
     api.listGroupOrders().then((r) => setRooms(r.rooms)).catch(() => undefined);
@@ -106,6 +117,7 @@ export function GroupOrderDrawer({
     setFriendDiet(user.diet);
     setFriendAllergens(user.allergens);
     setCreateCity(user.city);
+    setAllowMultiple(true);
     refreshRooms();
 
     if (initialCode) {
@@ -139,12 +151,15 @@ export function GroupOrderDrawer({
     };
   }, [open, activeRoom, createCity]);
 
-  // Load room menu + live sync (SSE + 4s polling fallback)
+  // Live room sync (SSE + 4s polling fallback) + fetch open city restaurants for switching
   useEffect(() => {
     if (!open || !activeRoom) return;
+    setBrowseRestId(activeRoom.restaurant_id);
+    setBrowseRestSearch('');
+
     api
-      .getMenu(activeRoom.restaurant_id, true)
-      .then((res) => setDishes(res.dishes))
+      .listRestaurants({ city: activeRoom.city, include_closed: false, limit: 40 })
+      .then((res) => setRoomCityRestaurants(res.restaurants))
       .catch(() => undefined);
 
     const token = getAuthToken();
@@ -179,6 +194,26 @@ export function GroupOrderDrawer({
     };
   }, [open, activeRoom?.code, activeRoom?.status]);
 
+  // Load menu for whichever restaurant is currently selected in the switcher
+  useEffect(() => {
+    if (!open || !activeRoom) return;
+    const targetRestId = browseRestId || activeRoom.restaurant_id;
+    let cancelled = false;
+    setDishesLoading(true);
+    api
+      .getMenu(targetRestId, true)
+      .then((res) => {
+        if (!cancelled) setDishes(res.dishes);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setDishesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeRoom?.code, browseRestId]);
+
   const filteredRestaurants = useMemo(() => {
     const q = restSearch.trim().toLowerCase();
     return restaurants.filter((r) => {
@@ -186,6 +221,25 @@ export function GroupOrderDrawer({
       return `${r.name} ${r.id} ${r.cuisine}`.toLowerCase().includes(q);
     });
   }, [restaurants, restSearch]);
+
+  const filteredRoomRestaurants = useMemo(() => {
+    const q = browseRestSearch.trim().toLowerCase();
+    return roomCityRestaurants.filter((r) => {
+      if (!q) return true;
+      return `${r.name} ${r.id} ${r.cuisine}`.toLowerCase().includes(q);
+    });
+  }, [roomCityRestaurants, browseRestSearch]);
+
+  const activeBrowseRest = useMemo(() => {
+    if (!activeRoom) return null;
+    return (
+      roomCityRestaurants.find((r) => r.id === browseRestId) ?? {
+        id: activeRoom.restaurant_id,
+        name: activeRoom.restaurant_name,
+        cuisine: activeRoom.cuisine ?? 'Indian',
+      }
+    );
+  }, [roomCityRestaurants, browseRestId, activeRoom]);
 
   const filteredDishes = useMemo(() => {
     const q = dishSearch.trim().toLowerCase();
@@ -205,13 +259,26 @@ export function GroupOrderDrawer({
     () => groupItemsByParticipant(activeRoom?.items ?? []),
     [activeRoom?.items]
   );
+
+  const bySpot = useMemo(
+    () =>
+      activeRoom
+        ? groupItemsByRestaurant(activeRoom.items, activeRoom.restaurant_id, activeRoom.restaurant_name)
+        : [],
+    [activeRoom]
+  );
+
+  const spotCount = activeRoom
+    ? countUniqueRestaurants(activeRoom.items, activeRoom.restaurant_id)
+    : 0;
   const fees = estimateGroupFees(activeRoom?.subtotal ?? 0);
 
   if (!open) return null;
 
   const isHost = activeRoom ? activeRoom.host_user_id === user.id : false;
+  const allowMulti = activeRoom ? activeRoom.allow_multiple_restaurants ?? true : true;
 
-  const copyText = (key: 'code' | 'link' | 'msg', value: string) => {
+  const copyText = (key: 'code' | 'link' | 'msg' | 'split', value: string) => {
     navigator.clipboard?.writeText(value).catch(() => undefined);
     setCopiedKey(key);
     window.setTimeout(() => setCopiedKey(null), 1600);
@@ -247,7 +314,8 @@ export function GroupOrderDrawer({
     try {
       const res = await api.createGroupOrder(
         restaurantId.trim().toUpperCase(),
-        roomNote.trim() || undefined
+        roomNote.trim() || undefined,
+        allowMultiple
       );
       setActiveRoom(res.room);
       setRoomNote('');
@@ -382,7 +450,7 @@ export function GroupOrderDrawer({
                 Group Orders
               </h2>
               <p className="text-xs text-stone-500 truncate">
-                Share a link or room code — friends add dishes with no signup needed
+                Mix dishes from multiple restaurants — share a link or code with no signup needed
               </p>
             </div>
           </div>
@@ -448,13 +516,30 @@ export function GroupOrderDrawer({
                   </select>
                 </div>
 
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-stone-50 border border-stone-200 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowMultiple}
+                    onChange={(e) => setAllowMultiple(e.target.checked)}
+                    className="mt-0.5 accent-orange-700"
+                  />
+                  <div>
+                    <p className="font-medium text-stone-900">
+                      Allow items from multiple restaurants in {createCity}
+                    </p>
+                    <p className="text-stone-500 mt-0.5">
+                      Friends can switch between any open spot in {createCity} and combine everything into one group checkout.
+                    </p>
+                  </div>
+                </label>
+
                 <div className="relative">
                   <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={restSearch}
                     onChange={(e) => setRestSearch(e.target.value)}
-                    placeholder="Search restaurant name, cuisine, or ID..."
+                    placeholder="Pick starting restaurant (name, cuisine, or ID)..."
                     className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-stone-300 rounded-lg focus:border-orange-700 focus:outline-none"
                   />
                 </div>
@@ -509,7 +594,7 @@ export function GroupOrderDrawer({
                 >
                   {busy === '__create__'
                     ? 'Creating room...'
-                    : `Create Group Order${restaurantId ? ` (${restaurantId})` : ''}`}
+                    : `Create ${allowMultiple ? 'Multi-Restaurant ' : ''}Group Order`}
                 </button>
               </div>
 
@@ -522,6 +607,7 @@ export function GroupOrderDrawer({
                   <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl overflow-hidden">
                     {rooms.map((r) => {
                       const sm = statusMeta(r.status);
+                      const spots = countUniqueRestaurants(r.items, r.restaurant_id);
                       return (
                         <button
                           key={r.code}
@@ -536,6 +622,7 @@ export function GroupOrderDrawer({
                             <div className="flex items-center gap-2 flex-wrap">
                               <p className="text-sm font-medium text-stone-900 truncate">
                                 {r.restaurant_name}
+                                {spots > 1 ? ` + ${spots - 1} more` : ''}
                               </p>
                               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-stone-100 text-stone-600">
                                 {r.host_user_id === user.id ? 'Host' : 'Joined'}
@@ -546,7 +633,9 @@ export function GroupOrderDrawer({
                               {r.subtotal}
                             </p>
                           </div>
-                          <span className={`text-[11px] font-medium px-2 py-0.5 rounded border shrink-0 ${sm.classes}`}>
+                          <span
+                            className={`text-[11px] font-medium px-2 py-0.5 rounded border shrink-0 ${sm.classes}`}
+                          >
                             {sm.label}
                           </span>
                         </button>
@@ -574,7 +663,9 @@ export function GroupOrderDrawer({
                   </button>
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="font-display font-bold text-xl text-stone-900 leading-tight">
-                      {activeRoom.restaurant_name}
+                      {allowMulti
+                        ? `Group Order · ${activeRoom.city}`
+                        : activeRoom.restaurant_name}
                     </h3>
                     <span
                       className={`text-[11px] font-medium px-2 py-0.5 rounded border ${
@@ -583,10 +674,16 @@ export function GroupOrderDrawer({
                     >
                       {statusMeta(activeRoom.status).label}
                     </span>
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded border bg-stone-50 text-stone-700 border-stone-200 inline-flex items-center gap-1">
+                      <span className="w-1.5 h-1.5 rounded-full bg-green-600" />
+                      Live
+                    </span>
                   </div>
                   <p className="text-xs text-stone-500 mt-0.5">
-                    Host: {activeRoom.host_name} · {activeRoom.cuisine ?? 'Indian'} ·{' '}
-                    {activeRoom.city}
+                    Host: {activeRoom.host_name} ·{' '}
+                    {allowMulti
+                      ? `Any open restaurant in ${activeRoom.city} (started at ${activeRoom.restaurant_name})`
+                      : `${activeRoom.restaurant_name} only`}
                   </p>
                   {activeRoom.note && (
                     <p className="text-xs text-stone-700 mt-1.5 bg-stone-50 border border-stone-200 rounded-lg px-2.5 py-1.5 inline-block">
@@ -714,41 +811,58 @@ export function GroupOrderDrawer({
                 </div>
               </div>
 
-              {/* Participants Strip */}
+              {/* Participants Strip (click any chip to add dishes under that participant!) */}
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-stone-500">
-                  Participants ({activeRoom.participants.length})
+                  Participants ({activeRoom.participants.length}) · click to add on their behalf
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {activeRoom.participants.map((p, idx) => {
                     const spent = byPerson.find(
                       (b) => b.name.toLowerCase() === p.name.toLowerCase()
                     )?.subtotal;
+                    const active = friendName.trim().toLowerCase() === p.name.toLowerCase();
                     return (
-                      <span
+                      <button
                         key={`${p.name}-${idx}`}
-                        className="text-xs px-2.5 py-1 rounded-full bg-stone-100 border border-stone-200 text-stone-800 inline-flex items-center gap-1.5"
+                        type="button"
+                        onClick={() => {
+                          setFriendName(p.name);
+                          setFriendDiet(p.diet);
+                          setFriendAllergens(p.allergens);
+                        }}
+                        className={`text-xs px-2.5 py-1 rounded-full border inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-stone-900 text-white border-stone-900'
+                            : 'bg-stone-100 border-stone-200 text-stone-800 hover:border-stone-400'
+                        }`}
                       >
                         <span className="font-medium">{p.name}</span>
                         {p.user_id === activeRoom.host_user_id && (
-                          <span className="text-[10px] font-mono text-orange-800">Host</span>
+                          <span
+                            className={`text-[10px] font-mono ${
+                              active ? 'text-orange-300' : 'text-orange-800'
+                            }`}
+                          >
+                            Host
+                          </span>
                         )}
-                        <span className="text-[11px] text-stone-500">
+                        <span className={`text-[11px] ${active ? 'text-stone-300' : 'text-stone-500'}`}>
                           {p.diet}
                           {spent ? ` · ₹${spent}` : ''}
                         </span>
-                      </span>
+                      </button>
                     );
                   })}
                 </div>
               </div>
 
-              {/* Add Dishes Panel */}
+              {/* Add Dishes Panel (with Multi-Restaurant Switcher!) */}
               {activeRoom.status === 'OPEN' && (
                 <div className="space-y-3 p-4 rounded-2xl bg-stone-50 border border-stone-200">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs font-semibold text-stone-900">
-                      Add dishes (for yourself or on behalf of a friend)
+                      Adding for <span className="text-orange-800">{friendName.trim() || user.name}</span>
                     </p>
                     <div className="flex items-center gap-1 p-0.5 bg-stone-200/70 rounded-md text-[11px]">
                       {(['safe', 'all', 'jain'] as const).map((f) => (
@@ -765,6 +879,58 @@ export function GroupOrderDrawer({
                       ))}
                     </div>
                   </div>
+
+                  {/* Multi-restaurant switcher */}
+                  {allowMulti && (
+                    <div className="space-y-2 pb-2 border-b border-stone-200/80">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-stone-600">
+                        <span className="font-medium inline-flex items-center gap-1">
+                          <Store className="w-3.5 h-3.5 text-orange-700" />
+                          <span>Restaurant: {activeBrowseRest?.name}</span>
+                        </span>
+                        <span className="font-mono">{roomCityRestaurants.length} open</span>
+                      </div>
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-stone-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={browseRestSearch}
+                          onChange={(e) => setBrowseRestSearch(e.target.value)}
+                          placeholder={`Switch restaurant in ${activeRoom.city}...`}
+                          className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg focus:border-orange-700 focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                        {filteredRoomRestaurants.map((r) => {
+                          const selected = (browseRestId || activeRoom.restaurant_id) === r.id;
+                          return (
+                            <button
+                              key={r.id}
+                              type="button"
+                              onClick={() => {
+                                setBrowseRestId(r.id);
+                                setDishSearch('');
+                              }}
+                              className={`px-2.5 py-1.5 rounded-lg border text-left shrink-0 cursor-pointer transition-colors ${
+                                selected
+                                  ? 'bg-stone-900 text-white border-stone-900'
+                                  : 'bg-white text-stone-700 border-stone-200 hover:border-stone-400'
+                              }`}
+                            >
+                              <p className="text-[11px] font-medium whitespace-nowrap">{r.name}</p>
+                              <p
+                                className={`text-[10px] font-mono whitespace-nowrap ${
+                                  selected ? 'text-stone-300' : 'text-stone-500'
+                                }`}
+                              >
+                                {r.cuisine} · {r.rating.toFixed(1)}★
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <input
@@ -814,65 +980,68 @@ export function GroupOrderDrawer({
                       type="text"
                       value={dishSearch}
                       onChange={(e) => setDishSearch(e.target.value)}
-                      placeholder="Search menu dishes..."
+                      placeholder={`Search dishes at ${activeBrowseRest?.name ?? 'restaurant'}...`}
                       className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-stone-300 rounded-lg focus:border-orange-700 focus:outline-none"
                     />
                   </div>
 
                   <div className="max-h-56 overflow-y-auto divide-y divide-stone-100 border border-stone-200 rounded-xl bg-white">
-                    {filteredDishes.map((dish) => {
-                      const check = checkDishSafetyForParticipant(
-                        dish,
-                        friendDiet,
-                        friendAllergens
-                      );
-                      return (
-                        <div
-                          key={dish.id}
-                          className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <DietMark vegType={dish.veg_type} />
-                              <p
-                                className={`font-medium truncate ${
-                                  check.safe ? 'text-stone-900' : 'text-stone-400'
-                                }`}
-                              >
-                                {dish.name}
-                              </p>
-                            </div>
-                            <p className="text-[11px] text-stone-500 mt-0.5 font-mono">
-                              ₹{dish.price} · Spice {dish.spice_level}/5
-                              {dish.jain_friendly ? ' · Jain' : ''}
-                              {dish.allergens.length > 0
-                                ? ` · ${dish.allergens.join(', ').replace(/_/g, ' ')}`
-                                : ''}
-                            </p>
-                            {!check.safe && (
-                              <p className="text-[11px] text-amber-800">{check.reason}</p>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => void handleAddDish(dish)}
-                            disabled={busy === dish.id || !check.safe}
-                            className={`px-2.5 py-1.5 text-[11px] font-medium rounded-lg shrink-0 inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 ${
-                              check.safe
-                                ? 'bg-stone-900 text-white hover:bg-stone-800'
-                                : 'bg-stone-100 text-stone-500 border border-stone-200'
-                            }`}
-                          >
-                            <Plus className="w-3 h-3" />
-                            <span>{check.safe ? (busy === dish.id ? '...' : 'Add') : 'Blocked'}</span>
-                          </button>
-                        </div>
-                      );
-                    })}
-                    {filteredDishes.length === 0 && (
+                    {dishesLoading ? (
+                      <p className="p-4 text-xs text-stone-500 text-center">Loading menu...</p>
+                    ) : filteredDishes.length === 0 ? (
                       <p className="p-4 text-xs text-stone-500 text-center">
                         No dishes match your current filter.
                       </p>
+                    ) : (
+                      filteredDishes.map((dish) => {
+                        const check = checkDishSafetyForParticipant(
+                          dish,
+                          friendDiet,
+                          friendAllergens
+                        );
+                        return (
+                          <div
+                            key={dish.id}
+                            className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <DietMark vegType={dish.veg_type} />
+                                <p
+                                  className={`font-medium truncate ${
+                                    check.safe ? 'text-stone-900' : 'text-stone-400'
+                                  }`}
+                                >
+                                  {dish.name}
+                                </p>
+                              </div>
+                              <p className="text-[11px] text-stone-500 mt-0.5 font-mono">
+                                ₹{dish.price} · Spice {dish.spice_level}/5
+                                {dish.jain_friendly ? ' · Jain' : ''}
+                                {dish.allergens.length > 0
+                                  ? ` · ${dish.allergens.join(', ').replace(/_/g, ' ')}`
+                                  : ''}
+                              </p>
+                              {!check.safe && (
+                                <p className="text-[11px] text-amber-800">{check.reason}</p>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleAddDish(dish)}
+                              disabled={busy === dish.id || !check.safe}
+                              className={`px-2.5 py-1.5 text-[11px] font-medium rounded-lg shrink-0 inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 ${
+                                check.safe
+                                  ? 'bg-stone-900 text-white hover:bg-stone-800'
+                                  : 'bg-stone-100 text-stone-500 border border-stone-200'
+                              }`}
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>{check.safe ? (busy === dish.id ? '...' : 'Add') : 'Blocked'}</span>
+                            </button>
+                          </div>
+                        );
+                      })
                     )}
                   </div>
                 </div>
@@ -880,39 +1049,68 @@ export function GroupOrderDrawer({
 
               {/* Shared Bag + Split Bill */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-stone-900">
-                    Items in room ({activeRoom.total_items})
+                    Bag · {activeRoom.total_items} item{activeRoom.total_items === 1 ? '' : 's'}
+                    {spotCount > 0 ? ` · ${spotCount} spot${spotCount === 1 ? '' : 's'}` : ''}
                   </span>
                   <div className="flex items-center gap-1 p-0.5 bg-stone-100 rounded-md text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setViewMode('person')}
-                      className={`px-2 py-0.5 rounded cursor-pointer ${
-                        viewMode === 'person'
-                          ? 'bg-white text-stone-900 shadow-xs font-medium'
-                          : 'text-stone-600'
-                      }`}
-                    >
-                      Split by person
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setViewMode('all')}
-                      className={`px-2 py-0.5 rounded cursor-pointer ${
-                        viewMode === 'all'
-                          ? 'bg-white text-stone-900 shadow-xs font-medium'
-                          : 'text-stone-600'
-                      }`}
-                    >
-                      All items
-                    </button>
+                    {(
+                      [
+                        { k: 'person', l: 'By person' },
+                        { k: 'spot', l: 'By spot' },
+                        { k: 'all', l: 'All items' },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.k}
+                        type="button"
+                        onClick={() => setViewMode(t.k)}
+                        className={`px-2 py-0.5 rounded cursor-pointer whitespace-nowrap ${
+                          viewMode === t.k
+                            ? 'bg-white text-stone-900 shadow-xs font-medium'
+                            : 'text-stone-600'
+                        }`}
+                      >
+                        {t.l}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
+                {/* Free delivery tracker */}
+                {activeRoom.subtotal > 0 && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span
+                        className={
+                          fees.freeDeliveryRemaining === 0
+                            ? 'text-green-800 font-medium'
+                            : 'text-stone-600'
+                        }
+                      >
+                        {fees.freeDeliveryRemaining === 0
+                          ? 'Free delivery unlocked!'
+                          : `Add ₹${fees.freeDeliveryRemaining} more for free delivery`}
+                      </span>
+                      <span className="font-mono text-stone-500 tabular-nums">
+                        ₹{activeRoom.subtotal}/₹{FREE_DELIVERY_THRESHOLD}
+                      </span>
+                    </div>
+                    <div className="h-1.5 bg-stone-100 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          fees.freeDeliveryRemaining === 0 ? 'bg-green-700' : 'bg-orange-600'
+                        }`}
+                        style={{ width: `${fees.freeDeliveryPct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 {activeRoom.items.length === 0 ? (
                   <p className="text-xs text-stone-500 py-6 text-center border border-dashed border-stone-200 rounded-xl">
-                    No dishes added yet. Share code <strong className="font-mono">{activeRoom.code}</strong> or add an item above.
+                    No dishes added yet. Share code <strong className="font-mono">{activeRoom.code}</strong> or pick a dish from any open restaurant above.
                   </p>
                 ) : viewMode === 'person' ? (
                   <div className="space-y-2.5">
@@ -934,6 +1132,7 @@ export function GroupOrderDrawer({
                             const canEdit =
                               activeRoom.status === 'OPEN' &&
                               (isHost || item.added_by_user_id === user.id);
+                            const spotName = item.restaurant_name ?? activeRoom.restaurant_name;
                             return (
                               <div
                                 key={item.id}
@@ -943,8 +1142,8 @@ export function GroupOrderDrawer({
                                   <p className="font-medium text-stone-900 truncate">
                                     {item.dish_name}
                                   </p>
-                                  <p className="text-[11px] text-stone-500 font-mono">
-                                    ₹{item.unit_price} each · {item.veg_type}
+                                  <p className="text-[11px] text-stone-500 truncate">
+                                    {spotName} · ₹{item.unit_price} each · {item.veg_type}
                                     {item.jain_friendly ? ' · jain' : ''}
                                   </p>
                                 </div>
@@ -1000,12 +1199,72 @@ export function GroupOrderDrawer({
                       </div>
                     ))}
                   </div>
+                ) : viewMode === 'spot' ? (
+                  <div className="space-y-2.5">
+                    {bySpot.map((spot) => (
+                      <div
+                        key={spot.restaurant_id}
+                        className="rounded-xl border border-stone-200 overflow-hidden"
+                      >
+                        <div className="px-4 py-2 bg-stone-50 border-b border-stone-200 flex items-center justify-between text-xs">
+                          <span className="font-semibold text-stone-900 inline-flex items-center gap-1.5 truncate">
+                            <Store className="w-3.5 h-3.5 text-orange-700 shrink-0" />
+                            <span className="truncate">
+                              {spot.restaurant_name} ({spot.count})
+                            </span>
+                          </span>
+                          <span className="font-mono font-semibold text-stone-900 tabular-nums shrink-0">
+                            ₹{spot.subtotal}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-stone-100">
+                          {spot.items.map((item) => {
+                            const canEdit =
+                              activeRoom.status === 'OPEN' &&
+                              (isHost || item.added_by_user_id === user.id);
+                            return (
+                              <div
+                                key={item.id}
+                                className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <p className="font-medium text-stone-900 truncate">
+                                    {item.quantity}× {item.dish_name}
+                                  </p>
+                                  <p className="text-[11px] text-stone-500">
+                                    for {item.participant_name} · ₹{item.unit_price} each
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="font-mono text-stone-900 tabular-nums">
+                                    ₹{item.line_total}
+                                  </span>
+                                  {canEdit && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleUpdateQty(item.id, 0)}
+                                      disabled={busy === item.id}
+                                      aria-label="Remove item"
+                                      className="text-stone-400 hover:text-red-700 cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 ) : (
                   <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl overflow-hidden">
                     {activeRoom.items.map((item) => {
                       const canEdit =
                         activeRoom.status === 'OPEN' &&
                         (isHost || item.added_by_user_id === user.id);
+                      const spotName = item.restaurant_name ?? activeRoom.restaurant_name;
                       return (
                         <div
                           key={item.id}
@@ -1016,7 +1275,7 @@ export function GroupOrderDrawer({
                               {item.quantity}× {item.dish_name}
                             </p>
                             <p className="text-stone-500">
-                              Added by {item.participant_name} · {item.veg_type}
+                              {spotName} · Added by {item.participant_name} · {item.veg_type}
                               {item.jain_friendly ? ' · jain' : ''}
                             </p>
                           </div>
@@ -1042,25 +1301,47 @@ export function GroupOrderDrawer({
                 )}
 
                 {activeRoom.items.length > 0 && (
-                  <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200 space-y-1.5 text-xs">
-                    <div className="flex justify-between text-stone-600">
-                      <span>Subtotal</span>
-                      <span className="font-mono tabular-nums">₹{activeRoom.subtotal}</span>
+                  <div className="space-y-2">
+                    <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200 space-y-1.5 text-xs">
+                      <div className="flex justify-between text-stone-600">
+                        <span>
+                          Subtotal ({spotCount} spot{spotCount === 1 ? '' : 's'})
+                        </span>
+                        <span className="font-mono tabular-nums">₹{activeRoom.subtotal}</span>
+                      </div>
+                      <div className="flex justify-between text-stone-600">
+                        <span>Delivery fee</span>
+                        <span className="font-mono tabular-nums">
+                          {fees.deliveryFee === 0 ? 'Free' : `₹${fees.deliveryFee}`}
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-stone-600">
+                        <span>GST (5%)</span>
+                        <span className="font-mono tabular-nums">₹{fees.taxes}</span>
+                      </div>
+                      <div className="pt-1.5 border-t border-stone-200 flex justify-between text-sm font-semibold text-stone-900">
+                        <span>Estimated Total</span>
+                        <span className="font-mono tabular-nums">₹{fees.total}</span>
+                      </div>
                     </div>
-                    <div className="flex justify-between text-stone-600">
-                      <span>Delivery fee</span>
-                      <span className="font-mono tabular-nums">
-                        {fees.deliveryFee === 0 ? 'Free' : `₹${fees.deliveryFee}`}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-stone-600">
-                      <span>GST (5%)</span>
-                      <span className="font-mono tabular-nums">₹{fees.taxes}</span>
-                    </div>
-                    <div className="pt-1.5 border-t border-stone-200 flex justify-between text-sm font-semibold text-stone-900">
-                      <span>Estimated Total</span>
-                      <span className="font-mono tabular-nums">₹{fees.total}</span>
-                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => copyText('split', buildSplitSummaryText(activeRoom))}
+                      className="w-full py-2 text-xs font-medium text-stone-800 bg-white hover:bg-stone-50 border border-stone-300 rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedKey === 'split' ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-green-700" />
+                          <span>Bill split summary copied!</span>
+                        </>
+                      ) : (
+                        <>
+                          <ReceiptText className="w-3.5 h-3.5" />
+                          <span>Copy Bill Split Summary</span>
+                        </>
+                      )}
+                    </button>
                   </div>
                 )}
               </div>
@@ -1071,7 +1352,7 @@ export function GroupOrderDrawer({
                   <div className="flex items-start gap-2 text-xs text-stone-600">
                     <ShieldCheck className="w-4 h-4 text-green-700 shrink-0 mt-0.5" />
                     <span>
-                      Importing merges duplicate dishes, re-checks every item against your host diet &amp; allergen rules, and sends you to Preview → Confirm checkout.
+                      Importing combines all {spotCount} restaurant{spotCount === 1 ? '' : 's'}, merges duplicate dishes, re-checks host diet &amp; allergen rules, and sends you to Preview → Confirm checkout.
                     </span>
                   </div>
                   <button
@@ -1082,7 +1363,7 @@ export function GroupOrderDrawer({
                   >
                     {busy === '__checkout__'
                       ? 'Loading into cart...'
-                      : `Load ${activeRoom.total_items} Items into Host Cart · ₹${fees.total}`}
+                      : `Load ${activeRoom.total_items} Items (${spotCount} spot${spotCount === 1 ? '' : 's'}) into Host Cart · ₹${fees.total}`}
                   </button>
                 </div>
               )}

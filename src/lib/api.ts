@@ -214,10 +214,14 @@ export const api = {
   listGroupOrders() {
     return apiJson<{ rooms: GroupOrderRoom[] }>('/api/group-orders');
   },
-  createGroupOrder(restaurant_id: string, note?: string) {
+  createGroupOrder(restaurant_id: string, note?: string, allow_multiple_restaurants = true) {
     return apiJson<{ room: GroupOrderRoom }>('/api/group-orders', {
       method: 'POST',
-      body: JSON.stringify({ restaurant_id, ...(note ? { note } : {}) }),
+      body: JSON.stringify({
+        restaurant_id,
+        ...(note ? { note } : {}),
+        allow_multiple_restaurants,
+      }),
     });
   },
   getGroupOrderInfo(code: string) {
