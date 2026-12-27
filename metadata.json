@@ -1,0 +1,6 @@
+{
+  "name": "Twiggy Genie",
+  "description": "Order food from any AI assistant over MCP with built-in dietary, allergen, budget, and prompt-injection guardrails across 120 restaurants and 3,000 dishes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
