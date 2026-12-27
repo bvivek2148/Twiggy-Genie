@@ -409,12 +409,17 @@ Seeded directly from the Twiggy Genie v1 dataset (`restaurants.json`, `dishes.js
 | | `POST /api/orders/:id/advance` | Bearer | Manually advance simulator to next delivery stage |
 | | `POST /api/orders/:id/reorder` | Bearer | Re-add safe items from a past order into cart |
 | | `GET /api/orders/stream` | Bearer | SSE live delivery status updates |
-| **Group Orders** | `GET /api/group-orders` · `POST /api/group-orders` | Bearer | List or create a collaborative group order room |
-| | `GET /api/group-orders/:code` | Bearer | Fetch shared room state |
-| | `POST /api/group-orders/:code/items` | Bearer | Add participant dish (guarded by participant diet/allergens) |
-| | `DELETE /api/group-orders/:code/items/:itemId` | Bearer | Remove item from room (host or item owner) |
-| | `POST /api/group-orders/:code/checkout` | Bearer | Import room items into host cart |
-| | `GET /api/group-orders/:code/stream` | Bearer | SSE live updates for the room |
+| **Group Orders** | `GET /api/group-orders` · `POST /api/group-orders` | Bearer | List hosted/joined rooms or create a room (optional note) |
+| | `GET /api/group-orders/:code/info` | Public | Minimal invite preview for shared-link landing page |
+| | `POST /api/group-orders/:code/join` | Public | Guest join by link/code (returns room-scoped token only) |
+| | `POST /api/group-orders/:code/join-member` | Bearer | Signed-in member join by link/code |
+| | `GET /api/group-orders/:code` | Bearer / Room Guest | Fetch shared room state |
+| | `POST /api/group-orders/:code/items` | Bearer / Room Guest | Add dish (guarded by participant diet/allergens) |
+| | `PATCH /api/group-orders/:code/items/:itemId` | Bearer / Room Guest | Update item quantity (host or item owner) |
+| | `DELETE /api/group-orders/:code/items/:itemId` | Bearer / Room Guest | Remove item (host or item owner) |
+| | `PATCH /api/group-orders/:code/status` · `DELETE /api/group-orders/:code` | Bearer (Host) | Lock/reopen or delete room |
+| | `POST /api/group-orders/:code/checkout` | Bearer (Host) | Import room items into host cart |
+| | `GET /api/group-orders/:code/stream` | Bearer / Room Guest | SSE live updates (with 4s polling fallback) |
 | **Genie Chat** | `POST /api/chat` | Bearer | Streaming SSE Gemini ordering turn with tool traces |
 | | `GET /api/chat/history` · `DELETE /api/chat/history` | Bearer | Read or clear conversation history |
 | **Insights & Evals** | `GET /api/suggestions` | Optional | Live weather (Open-Meteo) & time-of-day diet-safe dish picks |

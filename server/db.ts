@@ -307,6 +307,8 @@ export async function createUser(input: {
   budget?: number;
   is_eval_user?: boolean;
   is_demo?: boolean;
+  is_group_guest?: boolean;
+  group_room_code?: string;
 }): Promise<StoredUser> {
   const city = normalizeCity(input.city);
   const address = input.address?.trim() || CITY_COORDS[city].defaultAddress;
@@ -330,6 +332,8 @@ export async function createUser(input: {
     created_at: createdAt,
     is_eval_user: input.is_eval_user,
     is_demo: input.is_demo,
+    is_group_guest: input.is_group_guest,
+    group_room_code: input.group_room_code,
     ...(input.password ? { password_hash: hashPassword(input.password) } : {}),
   };
 
@@ -892,13 +896,35 @@ export async function getGroupOrder(code: string): Promise<GroupOrderRoom | null
   return getJsonState().groupOrders?.[code] ?? null;
 }
 
+export async function deleteGroupOrder(code: string): Promise<void> {
+  const sql = getSql();
+  if (sql) {
+    await ensureDbReady();
+    await sql.query(`DELETE FROM twiggy_group_orders WHERE code = $1`, [code]);
+    return;
+  }
+
+  const state = getJsonState();
+  if (state.groupOrders?.[code]) {
+    delete state.groupOrders[code];
+    persistState(true);
+  }
+}
+
 export async function getUserGroupOrders(userId: string): Promise<GroupOrderRoom[]> {
   const sql = getSql();
   if (sql) {
     await ensureDbReady();
     const rows = asRowArray(
       await sql.query(
-        `SELECT data FROM twiggy_group_orders WHERE host_user_id = $1 ORDER BY updated_at DESC`,
+        `SELECT data FROM twiggy_group_orders
+         WHERE host_user_id = $1
+            OR EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(COALESCE(data->'participants', '[]'::jsonb)) p
+              WHERE p->>'user_id' = $1
+            )
+         ORDER BY updated_at DESC`,
         [userId]
       )
     );
@@ -908,7 +934,11 @@ export async function getUserGroupOrders(userId: string): Promise<GroupOrderRoom
   const state = getJsonState();
   if (!state.groupOrders) return [];
   return Object.values(state.groupOrders)
-    .filter((g) => g.host_user_id === userId)
+    .filter(
+      (g) =>
+        g.host_user_id === userId ||
+        g.participants.some((p) => p.user_id === userId)
+    )
     .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
 }
 

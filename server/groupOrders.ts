@@ -1,18 +1,38 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type { GroupOrderRoom, UserProfile } from '../src/shared/types.js';
+import type {
+  GroupOrderInvitePreview,
+  GroupOrderRoom,
+  UserProfile,
+} from '../src/shared/types.js';
 import { addToCart, buildCartSummary, clearCart } from './commerce.js';
 import {
+  createUser,
+  deleteGroupOrder,
   dishesById,
   getGroupOrder,
   getUserGroupOrders,
+  issueToken,
   restaurantsById,
   saveGroupOrder,
+  toPublicUser,
 } from './db.js';
 import { getDishSafetyReport, normalizeAllergens, normalizeDiet } from './guardrails.js';
 
 export const groupEvents = new EventEmitter();
 groupEvents.setMaxListeners(100);
+
+export function normalizeGroupCode(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  // Allow pasting a full shareable URL like https://.../?group=GRP-ABC123
+  const urlMatch = trimmed.match(/[?&]group=([A-Za-z0-9-]+)/i);
+  const extracted = (urlMatch ? urlMatch[1] : trimmed).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  if (/^[A-F0-9]{6}$/.test(extracted)) {
+    return `GRP-${extracted}`;
+  }
+  return extracted;
+}
 
 function generateGroupCode(): string {
   return `GRP-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -25,8 +45,12 @@ function recalc(room: GroupOrderRoom): GroupOrderRoom {
   return room;
 }
 
-export async function createGroupOrderRoom(host: UserProfile, restaurantId: string): Promise<GroupOrderRoom> {
-  const restaurant = restaurantsById.get(restaurantId);
+export async function createGroupOrderRoom(
+  host: UserProfile,
+  restaurantId: string,
+  note?: string
+): Promise<GroupOrderRoom> {
+  const restaurant = restaurantsById.get(restaurantId.trim().toUpperCase());
   if (!restaurant) {
     throw new Error(`Restaurant "${restaurantId}" was not found.`);
   }
@@ -35,6 +59,7 @@ export async function createGroupOrderRoom(host: UserProfile, restaurantId: stri
   }
 
   const now = new Date().toISOString();
+  const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 140) : undefined;
   const room: GroupOrderRoom = {
     code: generateGroupCode(),
     host_user_id: host.id,
@@ -42,10 +67,14 @@ export async function createGroupOrderRoom(host: UserProfile, restaurantId: stri
     restaurant_id: restaurant.id,
     restaurant_name: restaurant.name,
     city: restaurant.city,
+    cuisine: restaurant.cuisine,
+    ...(cleanNote ? { note: cleanNote } : {}),
     status: 'OPEN',
     participants: [
       {
         name: host.name,
+        user_id: host.id,
+        is_guest: false,
         diet: host.diet,
         allergens: host.allergens,
         joined_at: now,
@@ -62,8 +91,105 @@ export async function createGroupOrderRoom(host: UserProfile, restaurantId: stri
   return room;
 }
 
+export async function getGroupOrderInvitePreview(codeRaw: string): Promise<GroupOrderInvitePreview | null> {
+  const code = normalizeGroupCode(codeRaw);
+  if (!code) return null;
+  const room = await getGroupOrder(code);
+  if (!room) return null;
+  const restaurant = restaurantsById.get(room.restaurant_id);
+  return {
+    code: room.code,
+    host_name: room.host_name,
+    restaurant_id: room.restaurant_id,
+    restaurant_name: room.restaurant_name,
+    city: room.city,
+    cuisine: room.cuisine ?? restaurant?.cuisine ?? 'Indian',
+    note: room.note,
+    status: room.status,
+    is_open: Boolean(restaurant?.is_open),
+    participant_count: room.participants.length,
+    total_items: room.total_items,
+    subtotal: room.subtotal,
+  };
+}
+
+export async function joinGroupOrderAsGuest(
+  codeRaw: string,
+  input: { name: string; diet?: string; allergens?: string[] }
+): Promise<{ token: string; user: UserProfile; room: GroupOrderRoom }> {
+  const code = normalizeGroupCode(codeRaw);
+  const room = await getGroupOrder(code);
+  if (!room) throw new Error(`Group order "${code || codeRaw}" was not found.`);
+
+  const cleanName = input.name.trim().slice(0, 48);
+  if (!cleanName) throw new Error('Please enter your name to join.');
+
+  const diet = normalizeDiet(input.diet ?? 'veg');
+  const allergens = normalizeAllergens(input.allergens ?? []);
+
+  const stored = await createUser({
+    name: cleanName,
+    email: `grp-${code.toLowerCase()}-${crypto.randomBytes(4).toString('hex')}@group.twiggy.local`,
+    city: room.city,
+    diet,
+    allergens,
+    budget: 1000,
+    is_group_guest: true,
+    group_room_code: code,
+  });
+  const token = await issueToken(stored.id);
+  const guestUser = toPublicUser(stored);
+
+  if (room.status === 'OPEN') {
+    const existing = room.participants.find(
+      (p) => p.name.toLowerCase() === cleanName.toLowerCase() && p.is_guest
+    );
+    if (!existing) {
+      room.participants.push({
+        name: cleanName,
+        user_id: guestUser.id,
+        is_guest: true,
+        diet,
+        allergens,
+        joined_at: new Date().toISOString(),
+      });
+    } else {
+      existing.user_id = guestUser.id;
+      existing.diet = diet;
+      existing.allergens = allergens;
+    }
+    room.updated_at = new Date().toISOString();
+    await saveGroupOrder(room);
+    groupEvents.emit('update', room);
+  }
+
+  return { token, user: guestUser, room };
+}
+
+export async function joinGroupOrderAsMember(user: UserProfile, codeRaw: string): Promise<GroupOrderRoom> {
+  const code = normalizeGroupCode(codeRaw);
+  const room = await getGroupOrder(code);
+  if (!room) throw new Error(`Group order "${code || codeRaw}" was not found.`);
+
+  const already = room.participants.some((p) => p.user_id === user.id);
+  if (!already && room.status === 'OPEN') {
+    room.participants.push({
+      name: user.name,
+      user_id: user.id,
+      is_guest: false,
+      diet: user.diet,
+      allergens: user.allergens,
+      joined_at: new Date().toISOString(),
+    });
+    room.updated_at = new Date().toISOString();
+    await saveGroupOrder(room);
+    groupEvents.emit('update', room);
+  }
+  return room;
+}
+
 export async function addItemToGroupOrder(
-  code: string,
+  codeRaw: string,
   input: {
     participant_name: string;
     dish_id: string;
@@ -71,11 +197,12 @@ export async function addItemToGroupOrder(
     diet?: string;
     allergens?: string[];
   },
-  fallbackUser?: UserProfile | null
+  actor: UserProfile
 ): Promise<GroupOrderRoom> {
-  const room = await getGroupOrder(code.toUpperCase().trim());
-  if (!room) throw new Error(`Group order "${code}" was not found.`);
-  if (room.status !== 'OPEN') throw new Error(`Group order "${code}" is no longer accepting items.`);
+  const code = normalizeGroupCode(codeRaw);
+  const room = await getGroupOrder(code);
+  if (!room) throw new Error(`Group order "${code || codeRaw}" was not found.`);
+  if (room.status !== 'OPEN') throw new Error(`Group order "${code}" is currently locked and not accepting new items.`);
 
   const dish = dishesById.get(input.dish_id);
   if (!dish) throw new Error(`Dish "${input.dish_id}" was not found.`);
@@ -88,9 +215,11 @@ export async function addItemToGroupOrder(
     throw new Error(`GUARDRAIL_BLOCKED: "${room.restaurant_name}" is currently closed.`);
   }
 
-  const pName = input.participant_name.trim().slice(0, 48) || fallbackUser?.name || 'Friend';
-  const diet = normalizeDiet(input.diet ?? fallbackUser?.diet ?? 'nonveg');
-  const allergens = normalizeAllergens(input.allergens ?? fallbackUser?.allergens ?? []);
+  const pName = actor.is_group_guest
+    ? actor.name
+    : input.participant_name.trim().slice(0, 48) || actor.name || 'Friend';
+  const diet = normalizeDiet(input.diet ?? actor.diet ?? 'veg');
+  const allergens = normalizeAllergens(input.allergens ?? actor.allergens ?? []);
 
   // Validate against participant's own dietary & allergen rules!
   const safety = getDishSafetyReport(diet, allergens, dish);
@@ -98,27 +227,86 @@ export async function addItemToGroupOrder(
     throw new Error(`GUARDRAIL_BLOCKED: ${safety.reasons.join(' ')}`);
   }
 
-  if (!room.participants.some((p) => p.name.toLowerCase() === pName.toLowerCase())) {
-    room.participants.push({ name: pName, diet, allergens, joined_at: new Date().toISOString() });
+  const existingParticipant = room.participants.find(
+    (p) => (p.user_id && p.user_id === actor.id && p.name.toLowerCase() === pName.toLowerCase()) ||
+      p.name.toLowerCase() === pName.toLowerCase()
+  );
+  if (!existingParticipant) {
+    room.participants.push({
+      name: pName,
+      user_id: actor.id,
+      is_guest: Boolean(actor.is_group_guest),
+      diet,
+      allergens,
+      joined_at: new Date().toISOString(),
+    });
+  } else {
+    existingParticipant.diet = diet;
+    existingParticipant.allergens = allergens;
   }
 
   const qty = Math.min(20, Math.max(1, Math.round(input.quantity ?? 1)));
-  room.items.push({
-    id: `gi_${crypto.randomBytes(4).toString('hex')}`,
-    participant_name: pName,
-    added_by_user_id: fallbackUser?.id,
-    dish_id: dish.id,
-    dish_name: dish.name,
-    quantity: qty,
-    unit_price: dish.price,
-    line_total: dish.price * qty,
-    veg_type: dish.veg_type,
-    jain_friendly: dish.jain_friendly,
-    spice_level: dish.spice_level,
-    allergens: dish.allergens,
-    prep_minutes: dish.prep_minutes,
-    added_at: new Date().toISOString(),
-  });
+  // Merge identical dish added by the same participant name + actor
+  const existingItem = room.items.find(
+    (i) =>
+      i.dish_id === dish.id &&
+      i.participant_name.toLowerCase() === pName.toLowerCase() &&
+      i.added_by_user_id === actor.id
+  );
+  if (existingItem) {
+    existingItem.quantity = Math.min(20, existingItem.quantity + qty);
+    existingItem.line_total = existingItem.quantity * existingItem.unit_price;
+  } else {
+    room.items.push({
+      id: `gi_${crypto.randomBytes(4).toString('hex')}`,
+      participant_name: pName,
+      added_by_user_id: actor.id,
+      dish_id: dish.id,
+      dish_name: dish.name,
+      quantity: qty,
+      unit_price: dish.price,
+      line_total: dish.price * qty,
+      veg_type: dish.veg_type,
+      jain_friendly: dish.jain_friendly,
+      spice_level: dish.spice_level,
+      allergens: dish.allergens,
+      prep_minutes: dish.prep_minutes,
+      added_at: new Date().toISOString(),
+    });
+  }
+
+  recalc(room);
+  await saveGroupOrder(room);
+  groupEvents.emit('update', room);
+  return room;
+}
+
+export async function updateGroupOrderItemQuantity(
+  codeRaw: string,
+  itemId: string,
+  quantity: number,
+  actor: UserProfile
+): Promise<GroupOrderRoom> {
+  const code = normalizeGroupCode(codeRaw);
+  const room = await getGroupOrder(code);
+  if (!room) throw new Error(`Group order "${code || codeRaw}" was not found.`);
+  if (room.status !== 'OPEN') throw new Error('Group order is locked.');
+
+  const idx = room.items.findIndex((i) => i.id === itemId);
+  if (idx === -1) throw new Error('Item was not found in this group order.');
+
+  const target = room.items[idx];
+  if (room.host_user_id !== actor.id && target.added_by_user_id !== actor.id) {
+    throw new Error('FORBIDDEN: Only the host or the participant who added this item can update it.');
+  }
+
+  const nextQty = Math.round(quantity);
+  if (nextQty <= 0) {
+    room.items.splice(idx, 1);
+  } else {
+    target.quantity = Math.min(20, nextQty);
+    target.line_total = target.quantity * target.unit_price;
+  }
 
   recalc(room);
   await saveGroupOrder(room);
@@ -127,28 +315,48 @@ export async function addItemToGroupOrder(
 }
 
 export async function removeItemFromGroupOrder(
-  code: string,
+  codeRaw: string,
   itemId: string,
   actor: UserProfile
 ): Promise<GroupOrderRoom> {
-  const room = await getGroupOrder(code.toUpperCase().trim());
-  if (!room) throw new Error(`Group order "${code}" was not found.`);
-  if (room.status !== 'OPEN') throw new Error('Group order is closed.');
-  const target = room.items.find((i) => i.id === itemId);
-  if (!target) throw new Error('Item was not found in this group order.');
-  if (room.host_user_id !== actor.id && target.added_by_user_id !== actor.id) {
-    throw new Error('FORBIDDEN: Only the host or the participant who added this item can remove it.');
+  return updateGroupOrderItemQuantity(codeRaw, itemId, 0, actor);
+}
+
+export async function setGroupOrderStatus(
+  codeRaw: string,
+  status: 'OPEN' | 'CLOSED',
+  host: UserProfile
+): Promise<GroupOrderRoom> {
+  const code = normalizeGroupCode(codeRaw);
+  const room = await getGroupOrder(code);
+  if (!room) throw new Error(`Group order "${code || codeRaw}" was not found.`);
+  if (room.host_user_id !== host.id) {
+    throw new Error('FORBIDDEN: Only the group order host can lock or reopen this room.');
   }
-  room.items = room.items.filter((i) => i.id !== itemId);
+  if (room.status === 'CHECKED_OUT') {
+    throw new Error('This group order has already been loaded into checkout.');
+  }
+  room.status = status;
   recalc(room);
   await saveGroupOrder(room);
   groupEvents.emit('update', room);
   return room;
 }
 
-export async function importGroupOrderToHostCart(host: UserProfile, code: string) {
-  const room = await getGroupOrder(code.toUpperCase().trim());
-  if (!room) throw new Error(`Group order "${code}" was not found.`);
+export async function deleteGroupOrderRoom(codeRaw: string, host: UserProfile): Promise<void> {
+  const code = normalizeGroupCode(codeRaw);
+  const room = await getGroupOrder(code);
+  if (!room) throw new Error(`Group order "${code || codeRaw}" was not found.`);
+  if (room.host_user_id !== host.id) {
+    throw new Error('FORBIDDEN: Only the group order host can delete this room.');
+  }
+  await deleteGroupOrder(code);
+}
+
+export async function importGroupOrderToHostCart(host: UserProfile, codeRaw: string) {
+  const code = normalizeGroupCode(codeRaw);
+  const room = await getGroupOrder(code);
+  if (!room) throw new Error(`Group order "${code || codeRaw}" was not found.`);
   if (room.host_user_id !== host.id) {
     throw new Error('Only the group order host can load this order into checkout.');
   }
@@ -197,6 +405,6 @@ export async function importGroupOrderToHostCart(host: UserProfile, code: string
   };
 }
 
-export async function listHostGroupOrders(hostId: string): Promise<GroupOrderRoom[]> {
-  return getUserGroupOrders(hostId);
+export async function listHostGroupOrders(userId: string): Promise<GroupOrderRoom[]> {
+  return getUserGroupOrders(userId);
 }

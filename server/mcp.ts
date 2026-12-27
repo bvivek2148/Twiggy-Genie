@@ -573,6 +573,18 @@ export async function handleMcpHttpRequest(req: Request, res: Response): Promise
     return;
   }
 
+  if (storedUser.is_group_guest) {
+    res.status(403).json({
+      jsonrpc: '2.0',
+      error: {
+        code: -32003,
+        message: 'Forbidden: group-order guest tokens cannot access /mcp.',
+      },
+      id: null,
+    });
+    return;
+  }
+
   if (req.method === 'GET' || req.method === 'DELETE') {
     res.status(405).json({
       jsonrpc: '2.0',

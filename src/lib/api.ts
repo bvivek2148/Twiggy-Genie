@@ -5,6 +5,7 @@ import type {
   DishView,
   EvalIntentResult,
   EvalRunSummary,
+  GroupOrderInvitePreview,
   GroupOrderRoom,
   GuardrailTestReport,
   OrderPreview,
@@ -213,29 +214,87 @@ export const api = {
   listGroupOrders() {
     return apiJson<{ rooms: GroupOrderRoom[] }>('/api/group-orders');
   },
-  createGroupOrder(restaurant_id: string) {
+  createGroupOrder(restaurant_id: string, note?: string) {
     return apiJson<{ room: GroupOrderRoom }>('/api/group-orders', {
       method: 'POST',
-      body: JSON.stringify({ restaurant_id }),
+      body: JSON.stringify({ restaurant_id, ...(note ? { note } : {}) }),
     });
   },
-  getGroupOrder(code: string) {
-    return apiJson<{ room: GroupOrderRoom }>(`/api/group-orders/${encodeURIComponent(code)}`);
+  getGroupOrderInfo(code: string) {
+    return apiJson<{ info: GroupOrderInvitePreview }>(
+      `/api/group-orders/${encodeURIComponent(code)}/info`
+    );
+  },
+  joinGroupOrderAsGuest(
+    code: string,
+    payload: { name: string; diet: string; allergens: string[] }
+  ) {
+    return apiJson<{ token: string; user: UserProfile; room: GroupOrderRoom }>(
+      `/api/group-orders/${encodeURIComponent(code)}/join`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  joinGroupOrderAsMember(code: string) {
+    return apiJson<{ room: GroupOrderRoom }>(
+      `/api/group-orders/${encodeURIComponent(code)}/join-member`,
+      { method: 'POST' }
+    );
+  },
+  getGroupOrder(code: string, overrideToken?: string) {
+    return apiJson<{ room: GroupOrderRoom }>(
+      `/api/group-orders/${encodeURIComponent(code)}`,
+      overrideToken ? { headers: { Authorization: `Bearer ${overrideToken}` } } : undefined
+    );
   },
   addGroupOrderItem(
     code: string,
-    payload: { participant_name: string; dish_id: string; quantity: number; diet?: string; allergens?: string[] }
+    payload: { participant_name: string; dish_id: string; quantity: number; diet?: string; allergens?: string[] },
+    overrideToken?: string
   ) {
-    return apiJson<{ room: GroupOrderRoom }>(`/api/group-orders/${encodeURIComponent(code)}/items`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    return apiJson<{ room: GroupOrderRoom }>(
+      `/api/group-orders/${encodeURIComponent(code)}/items`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        ...(overrideToken ? { headers: { Authorization: `Bearer ${overrideToken}` } } : {}),
+      }
+    );
   },
-  removeGroupOrderItem(code: string, itemId: string) {
+  updateGroupOrderItem(code: string, itemId: string, quantity: number, overrideToken?: string) {
     return apiJson<{ room: GroupOrderRoom }>(
       `/api/group-orders/${encodeURIComponent(code)}/items/${encodeURIComponent(itemId)}`,
-      { method: 'DELETE' }
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ quantity }),
+        ...(overrideToken ? { headers: { Authorization: `Bearer ${overrideToken}` } } : {}),
+      }
     );
+  },
+  removeGroupOrderItem(code: string, itemId: string, overrideToken?: string) {
+    return apiJson<{ room: GroupOrderRoom }>(
+      `/api/group-orders/${encodeURIComponent(code)}/items/${encodeURIComponent(itemId)}`,
+      {
+        method: 'DELETE',
+        ...(overrideToken ? { headers: { Authorization: `Bearer ${overrideToken}` } } : {}),
+      }
+    );
+  },
+  setGroupOrderStatus(code: string, status: 'OPEN' | 'CLOSED') {
+    return apiJson<{ room: GroupOrderRoom }>(
+      `/api/group-orders/${encodeURIComponent(code)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      }
+    );
+  },
+  deleteGroupOrder(code: string) {
+    return apiJson<{ ok: boolean }>(`/api/group-orders/${encodeURIComponent(code)}`, {
+      method: 'DELETE',
+    });
   },
   checkoutGroupOrder(code: string) {
     return apiJson<{ cart: CartSummary; room: GroupOrderRoom; skipped_items: string[] }>(

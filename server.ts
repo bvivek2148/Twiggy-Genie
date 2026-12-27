@@ -51,10 +51,17 @@ import { runEvalSuite } from './server/evals.js';
 import {
   addItemToGroupOrder,
   createGroupOrderRoom,
+  deleteGroupOrderRoom,
+  getGroupOrderInvitePreview,
   groupEvents,
   importGroupOrderToHostCart,
+  joinGroupOrderAsGuest,
+  joinGroupOrderAsMember,
   listHostGroupOrders,
+  normalizeGroupCode,
   removeItemFromGroupOrder,
+  setGroupOrderStatus,
+  updateGroupOrderItemQuantity,
 } from './server/groupOrders.js';
 import { runGuardrailSelfTest } from './server/guardrailTests.js';
 import { CITY_COORDS, getDishSafetyReport, HIGH_VALUE_THRESHOLD_INR } from './server/guardrails.js';
@@ -117,6 +124,12 @@ const requireAuth: RequestHandler = asyncHandler(async (req, res, next) => {
     res.status(401).json({ error: 'Authentication required. Please sign in or use a valid bearer token.' });
     return;
   }
+  if (stored.is_group_guest) {
+    res.status(403).json({
+      error: 'Guest group-order links only have access to their invited group order room.',
+    });
+    return;
+  }
   req.user = toPublicUser(stored);
   req.authToken = token;
   next();
@@ -127,6 +140,47 @@ const requireStreamAuth: RequestHandler = asyncHandler(async (req, res, next) =>
   const stored = await resolveUserByToken(token);
   if (!stored || !token) {
     res.status(401).json({ error: 'Authentication required. Please sign in or use a valid bearer token.' });
+    return;
+  }
+  if (stored.is_group_guest) {
+    res.status(403).json({
+      error: 'Guest group-order links cannot access private account streams.',
+    });
+    return;
+  }
+  req.user = toPublicUser(stored);
+  req.authToken = token;
+  next();
+});
+
+// Allows either a signed-in user or a guest participant token strictly scoped to :code.
+const requireGroupAccess: RequestHandler = asyncHandler(async (req, res, next) => {
+  const token = extractBearerToken(req);
+  const stored = await resolveUserByToken(token);
+  if (!stored || !token) {
+    res.status(401).json({ error: 'Join the group order or sign in first.' });
+    return;
+  }
+  const targetCode = normalizeGroupCode(String(req.params.code ?? ''));
+  if (stored.is_group_guest && normalizeGroupCode(stored.group_room_code ?? '') !== targetCode) {
+    res.status(403).json({ error: 'This guest token is only valid for its invited group order room.' });
+    return;
+  }
+  req.user = toPublicUser(stored);
+  req.authToken = token;
+  next();
+});
+
+const requireGroupStreamAuth: RequestHandler = asyncHandler(async (req, res, next) => {
+  const token = extractStreamToken(req);
+  const stored = await resolveUserByToken(token);
+  if (!stored || !token) {
+    res.status(401).json({ error: 'Join the group order or sign in first.' });
+    return;
+  }
+  const targetCode = normalizeGroupCode(String(req.params.code ?? ''));
+  if (stored.is_group_guest && normalizeGroupCode(stored.group_room_code ?? '') !== targetCode) {
+    res.status(403).json({ error: 'This guest token is only valid for its invited group order room.' });
     return;
   }
   req.user = toPublicUser(stored);
@@ -656,7 +710,7 @@ app.post(
 );
 
 // =========================================================================
-// Collaborative Group Orders (Bonus)
+// Collaborative Group Orders (Bonus — full shareable link & code flow)
 // =========================================================================
 app.get(
   '/api/group-orders',
@@ -671,12 +725,13 @@ app.post(
   requireAuth,
   asyncHandler(async (req, res) => {
     const restaurantId = typeof req.body?.restaurant_id === 'string' ? req.body.restaurant_id : '';
+    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
     if (!restaurantId) {
       res.status(400).json({ error: 'restaurant_id is required.' });
       return;
     }
     try {
-      const room = await createGroupOrderRoom(req.user!, restaurantId);
+      const room = await createGroupOrderRoom(req.user!, restaurantId, note);
       res.status(201).json({ room });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -687,11 +742,64 @@ app.post(
   })
 );
 
+// Public minimal invite card metadata (no emails, addresses, tokens, or item list)
 app.get(
-  '/api/group-orders/:code',
+  '/api/group-orders/:code/info',
+  asyncHandler(async (req, res) => {
+    const info = await getGroupOrderInvitePreview(String(req.params.code));
+    if (!info) {
+      res.status(404).json({ error: 'Group order room not found. Check the room code and try again.' });
+      return;
+    }
+    res.json({ info });
+  })
+);
+
+// Allows invited friends arriving via shared link or room code to join without full signup.
+// Returns a strictly room-scoped guest Bearer token (blocked from /mcp and all private APIs).
+app.post(
+  '/api/group-orders/:code/join',
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      name: z.string().min(1).max(48),
+      diet: z.string().optional().default('veg'),
+      allergens: z.array(z.string()).optional().default([]),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter your name to join this group order.' });
+      return;
+    }
+    try {
+      const joined = await joinGroupOrderAsGuest(String(req.params.code), parsed.data);
+      res.status(201).json(joined);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not join group order';
+      res.status(msg.toLowerCase().includes('not found') ? 404 : 400).json({ error: msg });
+    }
+  })
+);
+
+app.post(
+  '/api/group-orders/:code/join-member',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const room = await getGroupOrder(String(req.params.code).toUpperCase().trim());
+    try {
+      const room = await joinGroupOrderAsMember(req.user!, String(req.params.code));
+      res.json({ room });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Room not found';
+      res.status(msg.toLowerCase().includes('not found') ? 404 : 400).json({ error: msg });
+    }
+  })
+);
+
+app.get(
+  '/api/group-orders/:code',
+  requireGroupAccess,
+  asyncHandler(async (req, res) => {
+    const code = normalizeGroupCode(String(req.params.code));
+    const room = await getGroupOrder(code);
     if (!room) {
       res.status(404).json({ error: 'Group order room not found.' });
       return;
@@ -702,7 +810,7 @@ app.get(
 
 app.post(
   '/api/group-orders/:code/items',
-  requireAuth,
+  requireGroupAccess,
   asyncHandler(async (req, res) => {
     const schema = z.object({
       participant_name: z.string().min(1).max(48),
@@ -728,9 +836,35 @@ app.post(
   })
 );
 
+app.patch(
+  '/api/group-orders/:code/items/:itemId',
+  requireGroupAccess,
+  asyncHandler(async (req, res) => {
+    const quantity = Number(req.body?.quantity);
+    if (!Number.isFinite(quantity)) {
+      res.status(400).json({ error: 'Numeric quantity required.' });
+      return;
+    }
+    try {
+      const room = await updateGroupOrderItemQuantity(
+        String(req.params.code),
+        String(req.params.itemId),
+        quantity,
+        req.user!
+      );
+      res.json({ room });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not update item';
+      res.status(msg.startsWith('FORBIDDEN:') ? 403 : 400).json({
+        error: msg.replace('FORBIDDEN:', '').trim(),
+      });
+    }
+  })
+);
+
 app.delete(
   '/api/group-orders/:code/items/:itemId',
-  requireAuth,
+  requireGroupAccess,
   asyncHandler(async (req, res) => {
     try {
       const room = await removeItemFromGroupOrder(
@@ -741,6 +875,43 @@ app.delete(
       res.json({ room });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not remove item';
+      res.status(msg.startsWith('FORBIDDEN:') ? 403 : 400).json({
+        error: msg.replace('FORBIDDEN:', '').trim(),
+      });
+    }
+  })
+);
+
+app.patch(
+  '/api/group-orders/:code/status',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const status = req.body?.status === 'CLOSED' ? 'CLOSED' : req.body?.status === 'OPEN' ? 'OPEN' : null;
+    if (!status) {
+      res.status(400).json({ error: 'status must be "OPEN" or "CLOSED".' });
+      return;
+    }
+    try {
+      const room = await setGroupOrderStatus(String(req.params.code), status, req.user!);
+      res.json({ room });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not update room status';
+      res.status(msg.startsWith('FORBIDDEN:') ? 403 : 400).json({
+        error: msg.replace('FORBIDDEN:', '').trim(),
+      });
+    }
+  })
+);
+
+app.delete(
+  '/api/group-orders/:code',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      await deleteGroupOrderRoom(String(req.params.code), req.user!);
+      res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not delete room';
       res.status(msg.startsWith('FORBIDDEN:') ? 403 : 400).json({
         error: msg.replace('FORBIDDEN:', '').trim(),
       });
@@ -764,8 +935,8 @@ app.post(
   })
 );
 
-app.get('/api/group-orders/:code/stream', requireStreamAuth, (req: AuthedRequest, res: Response) => {
-  const code = String(req.params.code).toUpperCase().trim();
+app.get('/api/group-orders/:code/stream', requireGroupStreamAuth, (req: AuthedRequest, res: Response) => {
+  const code = normalizeGroupCode(String(req.params.code));
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');

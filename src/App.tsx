@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
+import { Users } from 'lucide-react';
 import { AuthLanding } from './components/AuthLanding';
 import { CartPanel } from './components/CartPanel';
 import { GenieChat } from './components/GenieChat';
 import { GroupOrderDrawer } from './components/GroupOrderDrawer';
+import { GroupOrderGuestPage } from './components/GroupOrderGuestPage';
 import { McpEvalsView } from './components/McpEvalsView';
 import { OrdersView } from './components/OrdersView';
 import { ProfileView } from './components/ProfileView';
@@ -55,6 +57,7 @@ export default function App() {
   const [groupOpen, setGroupOpen] = useState(false);
   const [groupCode, setGroupCode] = useState<string | null>(null);
   const [groupRestId, setGroupRestId] = useState<string | null>(null);
+  const [guestGroupView, setGuestGroupView] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
   const [mobileGeniePane, setMobileGeniePane] = useState<'chat' | 'cart'>('chat');
   const orderStatusesRef = useRef<Map<string, OrderRecord['status']>>(new Map());
@@ -68,9 +71,18 @@ export default function App() {
     const code = params.get('group');
     if (code) {
       setGroupCode(code.toUpperCase());
+      setGuestGroupView(true);
       setGroupOpen(true);
     }
   }, []);
+
+  const clearGroupQueryParam = () => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('group')) {
+      url.searchParams.delete('group');
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+    }
+  };
 
   const loadUserWorkspace = async (profile: UserProfile) => {
     setCart(EMPTY_CART(profile));
@@ -89,6 +101,7 @@ export default function App() {
   const handleAuthenticated = async (token: string, profile: UserProfile) => {
     setAuthToken(token);
     setUser(profile);
+    setGuestGroupView(false);
     setTab('genie');
     await loadUserWorkspace(profile);
   };
@@ -222,7 +235,31 @@ export default function App() {
   };
 
   if (!user) {
-    return <AuthLanding onAuthenticated={handleAuthenticated} />;
+    if (guestGroupView) {
+      return (
+        <GroupOrderGuestPage
+          initialCode={groupCode ?? ''}
+          onExit={() => {
+            setGuestGroupView(false);
+            setGroupCode(null);
+            clearGroupQueryParam();
+          }}
+          onGoSignIn={() => {
+            setGuestGroupView(false);
+            window.location.hash = '#login';
+          }}
+        />
+      );
+    }
+    return (
+      <AuthLanding
+        onAuthenticated={handleAuthenticated}
+        onOpenGroupJoin={(code) => {
+          setGroupCode(code ?? null);
+          setGuestGroupView(true);
+        }}
+      />
+    );
   }
 
   return (
@@ -262,16 +299,31 @@ export default function App() {
               })}
             </nav>
 
-            <button
-              type="button"
-              onClick={() => {
-                setTab('genie');
-                setMobileGeniePane('cart');
-              }}
-              className="px-3.5 sm:px-4 py-2 text-xs font-mono font-medium text-white bg-orange-700 hover:bg-orange-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
-            >
-              Cart · ₹{cart.total}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupCode(null);
+                  setGroupRestId(cart.restaurant_id ?? null);
+                  setGroupOpen(true);
+                }}
+                className="px-2.5 sm:px-3 py-2 text-xs font-medium text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <Users className="w-3.5 h-3.5 text-orange-700" />
+                <span className="hidden sm:inline">Group Order</span>
+                <span className="sm:hidden">Group</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('genie');
+                  setMobileGeniePane('cart');
+                }}
+                className="px-3 sm:px-4 py-2 text-xs font-mono font-medium text-white bg-orange-700 hover:bg-orange-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+              >
+                Cart · ₹{cart.total}
+              </button>
+            </div>
           </div>
 
           {/* Mobile navigation row — balanced across phone width, scrollable on ultra-narrow screens */}
@@ -387,7 +439,8 @@ export default function App() {
                     setMobileGeniePane('chat');
                   }}
                   onOpenGroupOrder={() => {
-                    setGroupRestId(cart.restaurant_id ?? 'R001');
+                    setGroupCode(null);
+                    setGroupRestId(cart.restaurant_id ?? null);
                     setGroupOpen(true);
                   }}
                   onOrderPlaced={(order, nextCart) => {
@@ -471,7 +524,11 @@ export default function App() {
         initialCode={groupCode}
         initialRestaurantId={groupRestId}
         user={user}
-        onClose={() => setGroupOpen(false)}
+        onClose={() => {
+          setGroupOpen(false);
+          setGroupCode(null);
+          clearGroupQueryParam();
+        }}
         onLoadedToCart={(nextCart, skipped) => {
           setCart(nextCart);
           setPreview(null);

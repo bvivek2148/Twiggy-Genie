@@ -86,6 +86,8 @@ export interface UserProfile {
   created_at: string;
   is_eval_user?: boolean;
   is_demo?: boolean;
+  is_group_guest?: boolean;
+  group_room_code?: string;
 }
 
 export interface CartItem {
@@ -227,6 +229,8 @@ export interface EvalRunSummary {
 
 export interface GroupOrderParticipant {
   name: string;
+  user_id?: string;
+  is_guest?: boolean;
   diet: DietType;
   allergens: string[];
   joined_at: string;
@@ -256,6 +260,8 @@ export interface GroupOrderRoom {
   restaurant_id: string;
   restaurant_name: string;
   city: string;
+  cuisine?: string;
+  note?: string;
   status: 'OPEN' | 'CHECKED_OUT' | 'CLOSED';
   participants: GroupOrderParticipant[];
   items: GroupOrderItem[];
@@ -263,6 +269,21 @@ export interface GroupOrderRoom {
   total_items: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface GroupOrderInvitePreview {
+  code: string;
+  host_name: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  city: string;
+  cuisine: string;
+  note?: string;
+  status: GroupOrderRoom['status'];
+  is_open: boolean;
+  participant_count: number;
+  total_items: number;
+  subtotal: number;
 }
 
 export interface DatasetStats {

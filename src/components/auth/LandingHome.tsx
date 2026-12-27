@@ -22,6 +22,7 @@ interface LandingHomeProps {
   stats: PublicCatalogSummary;
   onGoLogin: () => void;
   onGoSignup: (preset?: { city?: string; diet?: string; allergens?: string[] }) => void;
+  onOpenGroupJoin?: (code?: string) => void;
   onDemoLogin: () => Promise<void>;
   demoLoading: boolean;
   demoError: string | null;
@@ -90,6 +91,7 @@ export function LandingHome({
   stats,
   onGoLogin,
   onGoSignup,
+  onOpenGroupJoin,
   onDemoLogin,
   demoLoading,
   demoError,
@@ -297,6 +299,18 @@ export function LandingHome({
                   >
                     Sign in to continue
                   </button>
+                  {onOpenGroupJoin && (
+                    <>
+                      {' · '}
+                      <button
+                        type="button"
+                        onClick={() => onOpenGroupJoin()}
+                        className="font-medium text-orange-700 hover:text-orange-800 underline underline-offset-4 cursor-pointer"
+                      >
+                        Join a group order by code
+                      </button>
+                    </>
+                  )}
                 </p>
               </div>
 

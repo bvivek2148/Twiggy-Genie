@@ -8,6 +8,7 @@ import { FALLBACK_STATS, type AuthViewMode, type PublicCatalogSummary } from './
 
 interface AuthLandingProps {
   onAuthenticated: (token: string, user: UserProfile) => void;
+  onOpenGroupJoin?: (code?: string) => void;
 }
 
 function getInitialView(): AuthViewMode {
@@ -18,7 +19,7 @@ function getInitialView(): AuthViewMode {
   return 'home';
 }
 
-export function AuthLanding({ onAuthenticated }: AuthLandingProps) {
+export function AuthLanding({ onAuthenticated, onOpenGroupJoin }: AuthLandingProps) {
   const [view, setView] = useState<AuthViewMode>(getInitialView);
   const [stats, setStats] = useState<PublicCatalogSummary>(FALLBACK_STATS);
   const [signupPreset, setSignupPreset] = useState<{ city?: string; diet?: string; allergens?: string[] }>({});
@@ -114,6 +115,7 @@ export function AuthLanding({ onAuthenticated }: AuthLandingProps) {
       stats={stats}
       onGoLogin={() => navigate('login')}
       onGoSignup={(preset) => navigate('signup', preset)}
+      onOpenGroupJoin={onOpenGroupJoin}
       onDemoLogin={handleDemoLogin}
       demoLoading={demoLoading}
       demoError={demoError}
