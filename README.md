@@ -132,6 +132,7 @@ Copy `.env.example` to `.env`:
 | Variable | Required | Description |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | For Genie & Intent Evals | Server-side API key used exclusively in `server/gemini.ts` (`gemini-3.5-flash-lite`). Never exposed to the browser. |
+| `DATABASE_URL` | For Vercel / Serverless | Pooled Postgres connection URI (e.g., **Neon Postgres** with `?sslmode=require`). Tables auto-create on startup. Optional locally — falls back to `data/store.json` when unset. |
 | `APP_URL` | Optional | Public base URL of the hosted server (used in `/api/mcp/info` connection snippets). Defaults to the incoming request host. |
 | `PORT` | Optional | HTTP port for the Express server (defaults to `3000`). |
 | `NODE_ENV` | Optional | Set to `production` to serve static files from `dist/`. |
@@ -483,4 +484,4 @@ Seeded directly from the Twiggy Genie v1 dataset (`restaurants.json`, `dishes.js
 - **In-memory session tokens:** Bearer tokens (`twg_...`) live strictly in JavaScript memory on the client; no auth tokens or secrets are stored in `localStorage`.
 - **Untrusted data boundary:** All restaurant descriptions pass through `sanitizeUntrustedRestaurantText()` before reaching either the Gemini agent or external MCP tool consumers.
 - **Stateless `/mcp` transport:** Every `POST /mcp` request creates a fresh `McpServer` bound to the authenticated user profile and closes cleanly on response completion.
-- **Persistence:** Evaluation runs and user data are kept in `data/store.json` (plus runtime memory) seeded from the immutable v1 dataset files.
+- **Persistence:** Uses **Neon Postgres** (`@neondatabase/serverless`, auto-initialized schema) whenever `DATABASE_URL` is configured (required on Vercel serverless). Automatically falls back to `data/store.json` locally when `DATABASE_URL` is unset.

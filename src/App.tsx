@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AuthLanding } from './components/AuthLanding';
 import { CartPanel } from './components/CartPanel';
 import { GenieChat } from './components/GenieChat';
@@ -57,6 +57,11 @@ export default function App() {
   const [groupRestId, setGroupRestId] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [mobileGeniePane, setMobileGeniePane] = useState<'chat' | 'cart'>('chat');
+  const orderStatusesRef = useRef<Map<string, OrderRecord['status']>>(new Map());
+
+  useEffect(() => {
+    orderStatusesRef.current = new Map(orders.map((o) => [o.id, o.status]));
+  }, [orders]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -153,6 +158,60 @@ export default function App() {
       es.close();
     };
   }, [user?.id]);
+
+  // Serverless-friendly polling fallback: keeps active order status moving even when
+  // SSE streams cannot share in-memory timers across instances (e.g. on Vercel).
+  const hasActiveOrders = orders.some(
+    (o) => o.status !== 'DELIVERED' && o.status !== 'CANCELLED'
+  );
+  useEffect(() => {
+    if (!user || !hasActiveOrders) return;
+    let cancelled = false;
+    const id = window.setInterval(async () => {
+      try {
+        const res = await api.getOrders();
+        if (cancelled) return;
+        const prevMap = orderStatusesRef.current;
+        const newlyChanged = res.orders.filter(
+          (o) => prevMap.has(o.id) && prevMap.get(o.id) !== o.status
+        );
+        setOrders(res.orders);
+        setPreferences(res.preferences);
+        if (newlyChanged.length > 0) {
+          setMessages((msgs) => {
+            const existingIds = new Set(msgs.map((m) => m.id));
+            const additions: ChatMessage[] = [];
+            for (const order of newlyChanged) {
+              const evtId = `sse_${order.id}_${order.status}`;
+              if (existingIds.has(evtId)) continue;
+              const lastNote =
+                order.timeline[order.timeline.length - 1]?.note ??
+                `${order.id} updated to ${order.status.replace(/_/g, ' ')}.`;
+              additions.push({
+                id: evtId,
+                role: 'system_event',
+                content: `${order.id} is now ${order.status.replace(/_/g, ' ')}.`,
+                timestamp: new Date().toISOString(),
+                order_event: {
+                  order_id: order.id,
+                  status: order.status,
+                  restaurant_name: order.restaurant_name,
+                  note: lastNote,
+                },
+              });
+            }
+            return additions.length > 0 ? [...msgs, ...additions] : msgs;
+          });
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [user?.id, hasActiveOrders]);
 
   const upsertOrder = (order: OrderRecord) => {
     setOrders((prev) => {

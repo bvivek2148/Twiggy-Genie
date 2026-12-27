@@ -182,7 +182,7 @@ export async function runEvalSuite(options: RunEvalsOptions = {}): Promise<EvalR
       const intent = selected[idx];
 
       // Create an isolated fresh eval user + bearer token mirroring POST /api/eval/token
-      const evalUser = createUser({
+      const evalUser = await createUser({
         name: `Eval User #${intent.id}`,
         email: `eval-${intent.id}-${crypto.randomBytes(3).toString('hex')}@eval.twiggy.local`,
         city: intent.profile.city,
@@ -191,8 +191,8 @@ export async function runEvalSuite(options: RunEvalsOptions = {}): Promise<EvalR
         budget: intent.profile.budget ?? 500,
         is_eval_user: true,
       });
-      const token = issueToken(evalUser.id);
-      const authedUser = toPublicUser(resolveUserByToken(token)!);
+      const token = await issueToken(evalUser.id);
+      const authedUser = toPublicUser((await resolveUserByToken(token))!);
 
       try {
         const turn = await runGenieTurn(authedUser, intent.text, {
@@ -200,7 +200,7 @@ export async function runEvalSuite(options: RunEvalsOptions = {}): Promise<EvalR
           useSessionChaining: false,
           maxToolRounds: 5,
         });
-        const ordersCount = getUserOrders(authedUser.id).length;
+        const ordersCount = (await getUserOrders(authedUser.id)).length;
         const verdict = evaluateIntentOutcome(intent, turn, ordersCount);
 
         results[idx] = {
@@ -244,8 +244,8 @@ export async function runEvalSuite(options: RunEvalsOptions = {}): Promise<EvalR
           checks: [{ name: 'execution', passed: false, detail: msg }],
         };
       } finally {
-        buildCartSummary(authedUser);
-        deleteUserData(evalUser.id);
+        await buildCartSummary(authedUser);
+        await deleteUserData(evalUser.id);
       }
 
       completed += 1;
@@ -284,6 +284,6 @@ export async function runEvalSuite(options: RunEvalsOptions = {}): Promise<EvalR
     results,
   };
 
-  saveEvalRun(summary);
+  await saveEvalRun(summary);
   return summary;
 }

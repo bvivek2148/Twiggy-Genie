@@ -164,12 +164,12 @@ function getMealPeriodContext(): string {
   return 'late night (keep suggestions light and quick)';
 }
 
-function buildSystemInstruction(
+async function buildSystemInstruction(
   user: UserProfile,
   cart: CartSummary,
   weatherContext?: { condition?: string; label?: string; temperature_c?: number; time_slot?: string }
-): string {
-  const mem = getPreferenceMemory(user);
+): Promise<string> {
+  const mem = await getPreferenceMemory(user);
   const memoryLine =
     mem.total_orders > 0
       ? `Past order memory (${mem.total_orders} orders): favourite restaurant(s) = ${mem.top_restaurants
@@ -384,7 +384,7 @@ export async function executeMcpToolViaClient(
     }
 
     if (name === 'add_to_cart' || name === 'update_cart_item') {
-      const cart = buildCartSummary(user);
+      const cart = await buildCartSummary(user);
       return {
         isError: false,
         isBlocked: false,
@@ -401,7 +401,7 @@ export async function executeMcpToolViaClient(
     }
 
     if (name === 'preview_order') {
-      const cart = buildCartSummary(user);
+      const cart = await buildCartSummary(user);
       const preview: OrderPreview = {
         confirmation_id: String(data.confirmation_id ?? ''),
         expires_at: String(data.expires_at ?? ''),
@@ -428,7 +428,7 @@ export async function executeMcpToolViaClient(
     }
 
     if (name === 'place_order') {
-      const order = trackOrder(user, String(data.order_id ?? ''));
+      const order = await trackOrder(user, String(data.order_id ?? ''));
       return {
         isError: false,
         isBlocked: false,
@@ -440,7 +440,7 @@ export async function executeMcpToolViaClient(
     }
 
     if (name === 'cancel_order') {
-      const order = trackOrder(user, String(data.order_id ?? ''));
+      const order = await trackOrder(user, String(data.order_id ?? ''));
       return {
         isError: false,
         isBlocked: false,
@@ -510,7 +510,7 @@ export async function runGenieTurn(
   let outputTokens = 0;
 
   if (persistChat) {
-    appendChatMessage(user.id, {
+    await appendChatMessage(user.id, {
       id: `usr_${crypto.randomBytes(5).toString('hex')}`,
       role: 'user',
       content: userText,
@@ -518,11 +518,11 @@ export async function runGenieTurn(
     });
   }
 
-  const cartBefore = buildCartSummary(user);
-  const systemInstruction = buildSystemInstruction(user, cartBefore, options.weatherContext);
+  const cartBefore = await buildCartSummary(user);
+  const systemInstruction = await buildSystemInstruction(user, cartBefore, options.weatherContext);
 
   // Build initial interaction input; chain previous_interaction_id when available for multi-turn memory.
-  let previousInteractionId = useSessionChaining ? getLastInteractionId(user.id) : undefined;
+  let previousInteractionId = useSessionChaining ? await getLastInteractionId(user.id) : undefined;
   let pendingInput: unknown = userText;
   let finalReply = '';
   let latestInteractionId: string | undefined;
@@ -576,8 +576,8 @@ export async function runGenieTurn(
       // If a chained previous_interaction_id expired, retry once with a compact history summary.
       if (previousInteractionId && round === 0) {
         previousInteractionId = undefined;
-        setLastInteractionId(user.id, undefined);
-        const recent = getUserChat(user.id).slice(-8);
+        await setLastInteractionId(user.id, undefined);
+        const recent = (await getUserChat(user.id)).slice(-8);
         const contextNote = recent
           .filter((m) => m.role !== 'system_event')
           .map((m) => `${m.role === 'user' ? 'User' : 'Genie'}: ${m.content}`)
@@ -597,7 +597,7 @@ export async function runGenieTurn(
 
     if (interaction.id) {
       latestInteractionId = interaction.id;
-      if (useSessionChaining) setLastInteractionId(user.id, interaction.id);
+      if (useSessionChaining) await setLastInteractionId(user.id, interaction.id);
     }
 
     if (interaction.usage) {
@@ -646,7 +646,7 @@ export async function runGenieTurn(
         cb?.onOrderUpdated?.(exec.order);
       }
       if (exec.cartChanged) {
-        cb?.onCartUpdated?.(buildCartSummary(user));
+        cb?.onCartUpdated?.(await buildCartSummary(user));
       }
 
       const trace: ToolTraceEntry = {
@@ -717,7 +717,7 @@ export async function runGenieTurn(
       preview: turnState.preview,
       latency_ms: latencyMs,
     };
-    appendChatMessage(user.id, assistantMsg);
+    await appendChatMessage(user.id, assistantMsg);
   }
 
   return {
@@ -725,7 +725,7 @@ export async function runGenieTurn(
     toolTraces,
     preview: turnState.preview,
     placedOrder: turnState.placedOrder,
-    cart: buildCartSummary(user),
+    cart: await buildCartSummary(user),
     latencyMs,
     inputTokens,
     outputTokens,

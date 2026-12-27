@@ -60,21 +60,71 @@ const STATUS_NOTES: Record<OrderStatus, string> = {
 };
 
 const activeTimers = new Map<string, NodeJS.Timeout>();
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const STAGE_INTERVAL_MS = 10000;
 
-function scheduleNextOrderStep(orderId: string, delayMs = 9000): void {
+function scheduleNextOrderStep(orderId: string, delayMs = STAGE_INTERVAL_MS): void {
+  if (IS_SERVERLESS) return;
   const existing = activeTimers.get(orderId);
   if (existing) clearTimeout(existing);
 
   const timer = setTimeout(() => {
     activeTimers.delete(orderId);
-    advanceOrderStatus(orderId);
+    advanceOrderStatus(orderId).catch((err) => {
+      console.error('[commerce] Order advance failed:', err);
+    });
   }, delayMs);
   timer.unref?.();
   activeTimers.set(orderId, timer);
 }
 
-export function advanceOrderStatus(orderId: string): OrderRecord | null {
-  const order = getOrderById(orderId);
+// Progress order stages based on elapsed time since the latest timeline event.
+// Keeps order tracking moving smoothly even on stateless serverless hosts like Vercel.
+export async function syncOrderProgress(order: OrderRecord): Promise<OrderRecord> {
+  if (order.status === 'DELIVERED' || order.status === 'CANCELLED') return order;
+
+  const lastEntry = order.timeline[order.timeline.length - 1];
+  const lastAtMs = lastEntry ? Date.parse(lastEntry.at) : Date.parse(order.updated_at);
+  if (!Number.isFinite(lastAtMs)) return order;
+
+  const elapsedSteps = Math.floor((Date.now() - lastAtMs) / STAGE_INTERVAL_MS);
+  if (elapsedSteps <= 0) return order;
+
+  let idx = LIFECYCLE_STEPS.indexOf(order.status);
+  if (idx < 0 || idx >= LIFECYCLE_STEPS.length - 1) return order;
+
+  let changed = false;
+  for (let s = 0; s < elapsedSteps && idx < LIFECYCLE_STEPS.length - 1; s++) {
+    idx += 1;
+    const nextStatus = LIFECYCLE_STEPS[idx];
+    const eventAt = new Date(Math.min(Date.now(), lastAtMs + (s + 1) * STAGE_INTERVAL_MS)).toISOString();
+    order.status = nextStatus;
+    order.updated_at = eventAt;
+    order.timeline.push({
+      status: nextStatus,
+      at: eventAt,
+      note: STATUS_NOTES[nextStatus],
+    });
+    changed = true;
+  }
+
+  if (changed) {
+    await saveOrder(order);
+  }
+  return order;
+}
+
+export async function getUserOrdersWithProgress(userId: string): Promise<OrderRecord[]> {
+  const orders = await getUserOrders(userId);
+  const synced: OrderRecord[] = [];
+  for (const order of orders) {
+    synced.push(await syncOrderProgress(order));
+  }
+  return synced;
+}
+
+export async function advanceOrderStatus(orderId: string): Promise<OrderRecord | null> {
+  const order = await getOrderById(orderId);
   if (!order) return null;
   if (order.status === 'DELIVERED' || order.status === 'CANCELLED') return order;
 
@@ -90,7 +140,7 @@ export function advanceOrderStatus(orderId: string): OrderRecord | null {
     at: now,
     note: STATUS_NOTES[nextStatus],
   });
-  saveOrder(order);
+  await saveOrder(order);
 
   const eventPayload = {
     order_id: order.id,
@@ -102,7 +152,7 @@ export function advanceOrderStatus(orderId: string): OrderRecord | null {
   };
   orderEvents.emit('order_update', eventPayload);
 
-  appendChatMessage(order.user_id, {
+  await appendChatMessage(order.user_id, {
     id: `evt_${crypto.randomBytes(4).toString('hex')}`,
     role: 'system_event',
     content: `${order.id} from ${order.restaurant_name} is now ${nextStatus.replace(/_/g, ' ')}.`,
@@ -373,8 +423,8 @@ export function getMenu(
   };
 }
 
-export function buildCartSummary(user: UserProfile): CartSummary {
-  const items = getUserCart(user.id);
+export async function buildCartSummary(user: UserProfile): Promise<CartSummary> {
+  const items = await getUserCart(user.id);
   const subtotal = items.reduce((sum, i) => sum + i.line_total, 0);
   const deliveryFee = items.length === 0 ? 0 : subtotal >= 499 ? 0 : 29;
   const taxes = items.length === 0 ? 0 : Math.round(subtotal * 0.05);
@@ -415,10 +465,10 @@ export function buildCartSummary(user: UserProfile): CartSummary {
   };
 }
 
-export function addToCart(
+export async function addToCart(
   user: UserProfile,
   params: { dish_id: string; quantity?: number; replace_cart?: boolean }
-): { cart: CartSummary; added_item: CartItem; message: string } {
+): Promise<{ cart: CartSummary; added_item: CartItem; message: string }> {
   const dish = dishesById.get(params.dish_id);
   if (!dish) {
     throw new Error(`Dish "${params.dish_id}" was not found.`);
@@ -439,7 +489,7 @@ export function addToCart(
   }
 
   const qty = Math.min(50, Math.max(1, Math.round(params.quantity ?? 1)));
-  let items = getUserCart(user.id).map((i) => ({ ...i }));
+  let items = (await getUserCart(user.id)).map((i) => ({ ...i }));
 
   if (params.replace_cart) {
     items = items.filter((i) => i.restaurant_id === restaurant.id);
@@ -469,8 +519,8 @@ export function addToCart(
     items.push(targetItem);
   }
 
-  setUserCart(user.id, items);
-  const cart = buildCartSummary(user);
+  await setUserCart(user.id, items);
+  const cart = await buildCartSummary(user);
   return {
     cart,
     added_item: targetItem,
@@ -478,12 +528,12 @@ export function addToCart(
   };
 }
 
-export function updateCartItemQuantity(
+export async function updateCartItemQuantity(
   user: UserProfile,
   dishId: string,
   quantity: number
-): CartSummary {
-  const items = getUserCart(user.id).map((i) => ({ ...i }));
+): Promise<CartSummary> {
+  const items = (await getUserCart(user.id)).map((i) => ({ ...i }));
   const idx = items.findIndex((i) => i.dish_id === dishId);
   if (idx === -1) {
     throw new Error(`Dish "${dishId}" is not in your cart.`);
@@ -495,21 +545,21 @@ export function updateCartItemQuantity(
     items[idx].quantity = Math.min(50, nextQty);
     items[idx].line_total = items[idx].quantity * items[idx].unit_price;
   }
-  setUserCart(user.id, items);
+  await setUserCart(user.id, items);
   return buildCartSummary(user);
 }
 
-export function clearCart(user: UserProfile): CartSummary {
-  setUserCart(user.id, []);
+export async function clearCart(user: UserProfile): Promise<CartSummary> {
+  await setUserCart(user.id, []);
   return buildCartSummary(user);
 }
 
-export function viewCart(user: UserProfile): CartSummary {
+export async function viewCart(user: UserProfile): Promise<CartSummary> {
   return buildCartSummary(user);
 }
 
-export function previewOrder(user: UserProfile): OrderPreview {
-  const cart = buildCartSummary(user);
+export async function previewOrder(user: UserProfile): Promise<OrderPreview> {
+  const cart = await buildCartSummary(user);
   if (cart.items.length === 0) {
     throw new Error('Your cart is empty. Add at least one safe dish before previewing an order.');
   }
@@ -542,7 +592,7 @@ export function previewOrder(user: UserProfile): OrderPreview {
   const fingerprint = computeCartFingerprint(cart.items, user.address);
   const requiresHighValue = cart.total > HIGH_VALUE_THRESHOLD_INR;
 
-  saveConfirmation({
+  await saveConfirmation({
     confirmation_id: confirmationId,
     user_id: user.id,
     cart_fingerprint: fingerprint,
@@ -580,17 +630,17 @@ export function previewOrder(user: UserProfile): OrderPreview {
   };
 }
 
-export function placeOrder(
+export async function placeOrder(
   user: UserProfile,
   params: { confirmation_id: string; confirm_high_value?: boolean }
-): OrderRecord {
+): Promise<OrderRecord> {
   const confId = params.confirmation_id?.trim();
   if (!confId) {
     throw new Error(
       'GUARDRAIL_BLOCKED: A valid confirmation_id from preview_order is required before placing an order.'
     );
   }
-  const conf = getConfirmation(confId);
+  const conf = await getConfirmation(confId);
   if (!conf) {
     throw new Error(`GUARDRAIL_BLOCKED: Invalid confirmation_id "${confId}". Call preview_order first.`);
   }
@@ -604,7 +654,7 @@ export function placeOrder(
     throw new Error('GUARDRAIL_BLOCKED: This confirmation_id has expired. Call preview_order again.');
   }
 
-  const cart = buildCartSummary(user);
+  const cart = await buildCartSummary(user);
   if (cart.items.length === 0) {
     throw new Error('GUARDRAIL_BLOCKED: Your cart is empty.');
   }
@@ -639,10 +689,10 @@ export function placeOrder(
     );
   }
 
-  markConfirmationUsed(confId);
+  await markConfirmationUsed(confId);
   const now = new Date().toISOString();
   const order: OrderRecord = {
-    id: nextOrderId(),
+    id: await nextOrderId(),
     user_id: user.id,
     restaurant_id: uniqueRestIds[0],
     restaurant_name: verifiedRestNames.join(' + '),
@@ -666,8 +716,8 @@ export function placeOrder(
     confirmation_id: confId,
   };
 
-  saveOrder(order);
-  setUserCart(user.id, []);
+  await saveOrder(order);
+  await setUserCart(user.id, []);
 
   orderEvents.emit('order_update', {
     order_id: order.id,
@@ -682,19 +732,20 @@ export function placeOrder(
   return order;
 }
 
-export function trackOrder(user: UserProfile, orderId: string): OrderRecord {
-  const order = getOrderById(orderId);
+export async function trackOrder(user: UserProfile, orderId: string): Promise<OrderRecord> {
+  const order = await getOrderById(orderId);
   if (!order || order.user_id !== user.id) {
     throw new Error(`Order "${orderId}" was not found for your account.`);
   }
-  return order;
+  return syncOrderProgress(order);
 }
 
-export function cancelOrder(user: UserProfile, orderId: string, reason?: string): OrderRecord {
-  const order = getOrderById(orderId);
-  if (!order || order.user_id !== user.id) {
+export async function cancelOrder(user: UserProfile, orderId: string, reason?: string): Promise<OrderRecord> {
+  const existing = await getOrderById(orderId);
+  if (!existing || existing.user_id !== user.id) {
     throw new Error(`Order "${orderId}" was not found for your account.`);
   }
+  const order = await syncOrderProgress(existing);
   if (order.status === 'DELIVERED') {
     throw new Error(`Order "${orderId}" has already been delivered and cannot be cancelled.`);
   }
@@ -717,7 +768,7 @@ export function cancelOrder(user: UserProfile, orderId: string, reason?: string)
     at: now,
     note: order.cancel_reason,
   });
-  saveOrder(order);
+  await saveOrder(order);
 
   orderEvents.emit('order_update', {
     order_id: order.id,
@@ -731,8 +782,8 @@ export function cancelOrder(user: UserProfile, orderId: string, reason?: string)
   return order;
 }
 
-export function getPreferenceMemory(user: UserProfile): PreferenceMemory {
-  const orders = getUserOrders(user.id).filter((o) => o.status !== 'CANCELLED');
+export async function getPreferenceMemory(user: UserProfile): Promise<PreferenceMemory> {
+  const orders = (await getUserOrders(user.id)).filter((o) => o.status !== 'CANCELLED');
   const restCount = new Map<string, { restaurant_id: string; restaurant_name: string; count: number }>();
   const dishCount = new Map<string, { dish_id: string; dish_name: string; restaurant_name: string; count: number }>();
 

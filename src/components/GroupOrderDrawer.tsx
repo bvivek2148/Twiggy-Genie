@@ -71,11 +71,21 @@ export function GroupOrderDrawer({
       }
     };
     es.addEventListener('group_update', handler as EventListener);
+    const pollId =
+      activeRoom.status === 'OPEN'
+        ? window.setInterval(() => {
+            api
+              .getGroupOrder(activeRoom.code)
+              .then((res) => setActiveRoom(res.room))
+              .catch(() => undefined);
+          }, 4000)
+        : null;
     return () => {
       es.removeEventListener('group_update', handler as EventListener);
       es.close();
+      if (pollId !== null) window.clearInterval(pollId);
     };
-  }, [open, activeRoom?.code]);
+  }, [open, activeRoom?.code, activeRoom?.status]);
 
   if (!open) return null;
 

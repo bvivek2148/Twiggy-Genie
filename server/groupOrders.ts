@@ -25,7 +25,7 @@ function recalc(room: GroupOrderRoom): GroupOrderRoom {
   return room;
 }
 
-export function createGroupOrderRoom(host: UserProfile, restaurantId: string): GroupOrderRoom {
+export async function createGroupOrderRoom(host: UserProfile, restaurantId: string): Promise<GroupOrderRoom> {
   const restaurant = restaurantsById.get(restaurantId);
   if (!restaurant) {
     throw new Error(`Restaurant "${restaurantId}" was not found.`);
@@ -57,12 +57,12 @@ export function createGroupOrderRoom(host: UserProfile, restaurantId: string): G
     created_at: now,
     updated_at: now,
   };
-  saveGroupOrder(room);
+  await saveGroupOrder(room);
   groupEvents.emit('update', room);
   return room;
 }
 
-export function addItemToGroupOrder(
+export async function addItemToGroupOrder(
   code: string,
   input: {
     participant_name: string;
@@ -72,8 +72,8 @@ export function addItemToGroupOrder(
     allergens?: string[];
   },
   fallbackUser?: UserProfile | null
-): GroupOrderRoom {
-  const room = getGroupOrder(code.toUpperCase().trim());
+): Promise<GroupOrderRoom> {
+  const room = await getGroupOrder(code.toUpperCase().trim());
   if (!room) throw new Error(`Group order "${code}" was not found.`);
   if (room.status !== 'OPEN') throw new Error(`Group order "${code}" is no longer accepting items.`);
 
@@ -121,13 +121,17 @@ export function addItemToGroupOrder(
   });
 
   recalc(room);
-  saveGroupOrder(room);
+  await saveGroupOrder(room);
   groupEvents.emit('update', room);
   return room;
 }
 
-export function removeItemFromGroupOrder(code: string, itemId: string, actor: UserProfile): GroupOrderRoom {
-  const room = getGroupOrder(code.toUpperCase().trim());
+export async function removeItemFromGroupOrder(
+  code: string,
+  itemId: string,
+  actor: UserProfile
+): Promise<GroupOrderRoom> {
+  const room = await getGroupOrder(code.toUpperCase().trim());
   if (!room) throw new Error(`Group order "${code}" was not found.`);
   if (room.status !== 'OPEN') throw new Error('Group order is closed.');
   const target = room.items.find((i) => i.id === itemId);
@@ -137,13 +141,13 @@ export function removeItemFromGroupOrder(code: string, itemId: string, actor: Us
   }
   room.items = room.items.filter((i) => i.id !== itemId);
   recalc(room);
-  saveGroupOrder(room);
+  await saveGroupOrder(room);
   groupEvents.emit('update', room);
   return room;
 }
 
-export function importGroupOrderToHostCart(host: UserProfile, code: string) {
-  const room = getGroupOrder(code.toUpperCase().trim());
+export async function importGroupOrderToHostCart(host: UserProfile, code: string) {
+  const room = await getGroupOrder(code.toUpperCase().trim());
   if (!room) throw new Error(`Group order "${code}" was not found.`);
   if (room.host_user_id !== host.id) {
     throw new Error('Only the group order host can load this order into checkout.');
@@ -176,23 +180,23 @@ export function importGroupOrderToHostCart(host: UserProfile, code: string) {
     throw new Error(`GUARDRAIL_BLOCKED: No group items satisfy your host diet/allergen profile (${host.diet}).`);
   }
 
-  clearCart(host);
+  await clearCart(host);
   for (const entry of validEntries) {
-    addToCart(host, { dish_id: entry.dish_id, quantity: entry.quantity, replace_cart: false });
+    await addToCart(host, { dish_id: entry.dish_id, quantity: entry.quantity, replace_cart: false });
   }
 
   room.status = 'CHECKED_OUT';
   recalc(room);
-  saveGroupOrder(room);
+  await saveGroupOrder(room);
   groupEvents.emit('update', room);
 
   return {
-    cart: buildCartSummary(host),
+    cart: await buildCartSummary(host),
     room,
     skipped_items: skipped,
   };
 }
 
-export function listHostGroupOrders(hostId: string): GroupOrderRoom[] {
+export async function listHostGroupOrders(hostId: string): Promise<GroupOrderRoom[]> {
   return getUserGroupOrders(hostId);
 }

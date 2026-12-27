@@ -279,7 +279,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const res = addToCart(user, args);
+        const res = await addToCart(user, args);
         return formatToolOk({
           message: res.message,
           restaurant_id: res.cart.restaurant_id,
@@ -317,7 +317,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const cart = updateCartItemQuantity(user, args.dish_id, args.quantity);
+        const cart = await updateCartItemQuantity(user, args.dish_id, args.quantity);
         const msg =
           args.quantity <= 0
             ? `Removed ${args.dish_id} from cart. Cart total is now ₹${cart.total}.`
@@ -370,7 +370,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async () => {
       try {
-        const cart = viewCart(user);
+        const cart = await viewCart(user);
         return formatToolOk({
           restaurant_id: cart.restaurant_id,
           restaurant_name: cart.restaurant_name,
@@ -423,7 +423,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async () => {
       try {
-        const preview = previewOrder(user);
+        const preview = await previewOrder(user);
         return formatToolOk({
           confirmation_id: preview.confirmation_id,
           expires_at: preview.expires_at,
@@ -466,7 +466,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const order = placeOrder(user, args);
+        const order = await placeOrder(user, args);
         return formatToolOk({
           order_id: order.id,
           status: order.status,
@@ -508,7 +508,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const order = trackOrder(user, args.order_id);
+        const order = await trackOrder(user, args.order_id);
         return formatToolOk({
           order_id: order.id,
           status: order.status,
@@ -541,7 +541,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const order = cancelOrder(user, args.order_id, args.reason);
+        const order = await cancelOrder(user, args.order_id, args.reason);
         return formatToolOk({
           order_id: order.id,
           status: order.status,
@@ -559,7 +559,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
 export async function handleMcpHttpRequest(req: Request, res: Response): Promise<void> {
   const authHeader = req.headers.authorization;
   const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const storedUser = resolveUserByToken(token);
+  const storedUser = await resolveUserByToken(token);
 
   if (!storedUser) {
     res.status(401).json({

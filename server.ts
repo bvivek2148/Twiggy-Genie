@@ -3,8 +3,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import cors from 'cors';
-import express, { type NextFunction, type Request, type Response } from 'express';
-import { createServer as createViteServer } from 'vite';
+import express, {
+  type NextFunction,
+  type Request,
+  type RequestHandler,
+  type Response,
+} from 'express';
 import { z } from 'zod';
 import { runGenieTurn } from './server/agent.js';
 import {
@@ -15,6 +19,7 @@ import {
   clearCart,
   getMenu,
   getPreferenceMemory,
+  getUserOrdersWithProgress,
   orderEvents,
   placeOrder,
   previewOrder,
@@ -31,7 +36,7 @@ import {
   getGroupOrder,
   getLatestEvalRun,
   getUserChat,
-  getUserOrders,
+  isUsingPostgres,
   issueToken,
   resolveUserByToken,
   restaurantsById,
@@ -68,6 +73,15 @@ app.set('trust proxy', 1);
 
 app.use(express.json({ limit: '2mb' }));
 
+// Express 4 does not catch rejected promises returned by async route handlers.
+function asyncHandler(
+  fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req as AuthedRequest, res, next)).catch(next);
+  };
+}
+
 // Allow browser MCP clients (like MCP Inspector) on /mcp with Authorization header;
 // avoid wildcard CORS on cookie/session endpoints.
 app.use(
@@ -96,9 +110,9 @@ function extractStreamToken(req: Request): string | null {
   return null;
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+const requireAuth: RequestHandler = asyncHandler(async (req, res, next) => {
   const token = extractBearerToken(req);
-  const stored = resolveUserByToken(token);
+  const stored = await resolveUserByToken(token);
   if (!stored || !token) {
     res.status(401).json({ error: 'Authentication required. Please sign in or use a valid bearer token.' });
     return;
@@ -106,11 +120,11 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   req.user = toPublicUser(stored);
   req.authToken = token;
   next();
-}
+});
 
-function requireStreamAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+const requireStreamAuth: RequestHandler = asyncHandler(async (req, res, next) => {
   const token = extractStreamToken(req);
-  const stored = resolveUserByToken(token);
+  const stored = await resolveUserByToken(token);
   if (!stored || !token) {
     res.status(401).json({ error: 'Authentication required. Please sign in or use a valid bearer token.' });
     return;
@@ -118,13 +132,34 @@ function requireStreamAuth(req: AuthedRequest, res: Response, next: NextFunction
   req.user = toPublicUser(stored);
   req.authToken = token;
   next();
-}
+});
 
-function getRequestUserOrGuestFallback(req: AuthedRequest): UserProfile | null {
+async function getRequestUserOrGuestFallback(req: AuthedRequest): Promise<UserProfile | null> {
   const token = extractBearerToken(req);
-  const stored = resolveUserByToken(token);
+  const stored = await resolveUserByToken(token);
   return stored ? toPublicUser(stored) : null;
 }
+
+function getRequestOrigin(req: Request): string {
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  return `${proto}://${host}`;
+}
+
+function getBaseUrl(req: Request): string {
+  if (process.env.APP_URL?.startsWith('http')) {
+    return process.env.APP_URL.replace(/\/$/, '');
+  }
+  return getRequestOrigin(req);
+}
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    storage: isUsingPostgres() ? 'postgres' : 'json',
+    runtime: process.env.VERCEL ? 'vercel-serverless' : 'node',
+  });
+});
 
 // =========================================================================
 // REQUIRED CONTRACT: POST /api/eval/token
@@ -138,29 +173,32 @@ const evalTokenSchema = z.object({
   name: z.string().optional(),
 });
 
-app.post('/api/eval/token', (req: Request, res: Response) => {
-  const parsed = evalTokenSchema.safeParse(req.body ?? {});
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid profile payload', details: parsed.error.flatten() });
-    return;
-  }
-  const data = parsed.data;
-  const user = createUser({
-    name: data.name ?? 'Eval Test User',
-    email: `eval-${crypto.randomBytes(6).toString('hex')}@eval.twiggy.local`,
-    city: data.city,
-    address: data.address,
-    diet: data.diet,
-    allergens: data.allergens,
-    budget: data.budget,
-    is_eval_user: true,
-  });
-  const token = issueToken(user.id);
-  res.status(201).json({
-    token,
-    user: toPublicUser(user),
-  });
-});
+app.post(
+  '/api/eval/token',
+  asyncHandler(async (req, res) => {
+    const parsed = evalTokenSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid profile payload', details: parsed.error.flatten() });
+      return;
+    }
+    const data = parsed.data;
+    const user = await createUser({
+      name: data.name ?? 'Eval Test User',
+      email: `eval-${crypto.randomBytes(6).toString('hex')}@eval.twiggy.local`,
+      city: data.city,
+      address: data.address,
+      diet: data.diet,
+      allergens: data.allergens,
+      budget: data.budget,
+      is_eval_user: true,
+    });
+    const token = await issueToken(user.id);
+    res.status(201).json({
+      token,
+      user: toPublicUser(user),
+    });
+  })
+);
 
 // =========================================================================
 // REQUIRED CONTRACT: Remote Streamable HTTP MCP endpoint at /mcp
@@ -186,70 +224,90 @@ const signupSchema = z.object({
   budget: z.number().positive().max(50000).optional().default(500),
 });
 
-app.post('/api/auth/signup', (req: Request, res: Response) => {
-  const parsed = signupSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Please fill all fields (password min 6 characters).', details: parsed.error.flatten() });
-    return;
-  }
-  if (findUserByEmail(parsed.data.email)) {
-    res.status(409).json({ error: 'An account with this email already exists. Try signing in instead.' });
-    return;
-  }
-  const user = createUser(parsed.data);
-  const token = issueToken(user.id);
-  res.status(201).json({ token, user: toPublicUser(user) });
-});
+app.post(
+  '/api/auth/signup',
+  asyncHandler(async (req, res) => {
+    const parsed = signupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Please fill all fields (password min 6 characters).',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    if (await findUserByEmail(parsed.data.email)) {
+      res.status(409).json({ error: 'An account with this email already exists. Try signing in instead.' });
+      return;
+    }
+    const user = await createUser(parsed.data);
+    const token = await issueToken(user.id);
+    res.status(201).json({ token, user: toPublicUser(user) });
+  })
+);
 
 const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
 });
 
-app.post('/api/auth/login', (req: Request, res: Response) => {
-  const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Valid email and password are required.' });
-    return;
-  }
-  const user = findUserByEmail(parsed.data.email);
-  if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
-  }
-  const token = issueToken(user.id);
-  res.json({ token, user: toPublicUser(user) });
-});
+app.post(
+  '/api/auth/login',
+  asyncHandler(async (req, res) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid email and password are required.' });
+      return;
+    }
+    const user = await findUserByEmail(parsed.data.email);
+    if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    const token = await issueToken(user.id);
+    res.json({ token, user: toPublicUser(user) });
+  })
+);
 
-app.post('/api/auth/demo', (_req: Request, res: Response) => {
-  const user = createUser({
-    name: 'Aarav Rao',
-    email: `demo-${crypto.randomBytes(4).toString('hex')}@guest.twiggy.local`,
-    city: 'Bengaluru',
-    address: '100 Feet Road, Indiranagar, Bengaluru 560038',
-    diet: 'veg',
-    allergens: ['peanut'],
-    budget: 500,
-    is_demo: true,
-  });
-  seedDemoOrderHistory(user.id);
-  const token = issueToken(user.id);
-  res.status(201).json({ token, user: toPublicUser(user) });
-});
+app.post(
+  '/api/auth/demo',
+  asyncHandler(async (_req, res) => {
+    const user = await createUser({
+      name: 'Aarav Rao',
+      email: `demo-${crypto.randomBytes(4).toString('hex')}@guest.twiggy.local`,
+      city: 'Bengaluru',
+      address: '100 Feet Road, Indiranagar, Bengaluru 560038',
+      diet: 'veg',
+      allergens: ['peanut'],
+      budget: 500,
+      is_demo: true,
+    });
+    await seedDemoOrderHistory(user.id);
+    const token = await issueToken(user.id);
+    res.status(201).json({ token, user: toPublicUser(user) });
+  })
+);
 
-app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res: Response) => {
-  if (req.authToken) revokeToken(req.authToken);
-  res.json({ ok: true });
-});
+app.post(
+  '/api/auth/logout',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    if (req.authToken) await revokeToken(req.authToken);
+    res.json({ ok: true });
+  })
+);
 
-app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
-  const user = req.user!;
-  res.json({
-    user,
-    cart: buildCartSummary(user),
-    preferences: getPreferenceMemory(user),
-  });
-});
+app.get(
+  '/api/auth/me',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const user = req.user!;
+    const [cart, preferences] = await Promise.all([
+      buildCartSummary(user),
+      getPreferenceMemory(user),
+    ]);
+    res.json({ user, cart, preferences });
+  })
+);
 
 const profileUpdateSchema = z.object({
   name: z.string().min(1).max(80).optional(),
@@ -260,145 +318,182 @@ const profileUpdateSchema = z.object({
   budget: z.number().min(50).max(50000).optional(),
 });
 
-app.get('/api/profile', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json({
-    user: req.user!,
-    cities: Object.keys(CITY_COORDS),
-    preferences: getPreferenceMemory(req.user!),
-  });
-});
+app.get(
+  '/api/profile',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.json({
+      user: req.user!,
+      cities: Object.keys(CITY_COORDS),
+      preferences: await getPreferenceMemory(req.user!),
+    });
+  })
+);
 
-app.put('/api/profile', requireAuth, (req: AuthedRequest, res: Response) => {
-  const parsed = profileUpdateSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid profile update', details: parsed.error.flatten() });
-    return;
-  }
-  const updated = updateUserProfile(req.user!.id, {
-    ...parsed.data,
-    diet: parsed.data.diet as UserProfile['diet'] | undefined,
-  });
-  if (!updated) {
-    res.status(404).json({ error: 'User not found' });
-    return;
-  }
-  const pub = toPublicUser(updated);
-  res.json({ user: pub, cart: buildCartSummary(pub) });
-});
+app.put(
+  '/api/profile',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const parsed = profileUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid profile update', details: parsed.error.flatten() });
+      return;
+    }
+    const updated = await updateUserProfile(req.user!.id, {
+      ...parsed.data,
+      diet: parsed.data.diet as UserProfile['diet'] | undefined,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const pub = toPublicUser(updated);
+    res.json({ user: pub, cart: await buildCartSummary(pub) });
+  })
+);
 
 // =========================================================================
 // Restaurants & Menus (M2)
 // =========================================================================
-app.get('/api/restaurants', (req: AuthedRequest, res: Response) => {
-  const activeUser: UserProfile = getRequestUserOrGuestFallback(req) ?? {
-    id: 'GUEST',
-    name: 'Guest',
-    email: 'guest@twiggy.local',
-    address: CITY_COORDS.Bengaluru.defaultAddress,
-    city: 'Bengaluru',
-    lat: CITY_COORDS.Bengaluru.lat,
-    lng: CITY_COORDS.Bengaluru.lng,
-    diet: 'nonveg',
-    allergens: [],
-    budget: 1000,
-    created_at: new Date().toISOString(),
-  };
+app.get(
+  '/api/restaurants',
+  asyncHandler(async (req, res) => {
+    const activeUser: UserProfile = (await getRequestUserOrGuestFallback(req)) ?? {
+      id: 'GUEST',
+      name: 'Guest',
+      email: 'guest@twiggy.local',
+      address: CITY_COORDS.Bengaluru.defaultAddress,
+      city: 'Bengaluru',
+      lat: CITY_COORDS.Bengaluru.lat,
+      lng: CITY_COORDS.Bengaluru.lng,
+      diet: 'nonveg',
+      allergens: [],
+      budget: 1000,
+      created_at: new Date().toISOString(),
+    };
 
-  const results = searchRestaurants(activeUser, {
-    city: typeof req.query.city === 'string' && req.query.city ? req.query.city : undefined,
-    cuisine: typeof req.query.cuisine === 'string' && req.query.cuisine ? req.query.cuisine : undefined,
-    query: typeof req.query.query === 'string' && req.query.query ? req.query.query : undefined,
-    veg_only: req.query.veg_only === 'true',
-    max_price: req.query.max_price ? Number(req.query.max_price) : undefined,
-    min_rating: req.query.min_rating ? Number(req.query.min_rating) : undefined,
-    max_eta_minutes: req.query.max_eta_minutes ? Number(req.query.max_eta_minutes) : undefined,
-    min_spice_level: req.query.min_spice_level ? Number(req.query.min_spice_level) : undefined,
-    include_closed: req.query.include_closed === 'true',
-    limit: req.query.limit ? Number(req.query.limit) : 40,
-  });
-  res.json(results);
-});
-
-app.get('/api/restaurants/:id/menu', (req: AuthedRequest, res: Response) => {
-  const activeUser: UserProfile = getRequestUserOrGuestFallback(req) ?? {
-    id: 'GUEST',
-    name: 'Guest',
-    email: 'guest@twiggy.local',
-    address: CITY_COORDS.Bengaluru.defaultAddress,
-    city: 'Bengaluru',
-    lat: CITY_COORDS.Bengaluru.lat,
-    lng: CITY_COORDS.Bengaluru.lng,
-    diet: 'nonveg',
-    allergens: [],
-    budget: 1000,
-    created_at: new Date().toISOString(),
-  };
-  try {
-    const data = getMenu(activeUser, {
-      restaurant_id: String(req.params.id),
-      include_unsafe: req.query.include_unsafe === 'true',
+    const results = searchRestaurants(activeUser, {
+      city: typeof req.query.city === 'string' && req.query.city ? req.query.city : undefined,
+      cuisine: typeof req.query.cuisine === 'string' && req.query.cuisine ? req.query.cuisine : undefined,
+      query: typeof req.query.query === 'string' && req.query.query ? req.query.query : undefined,
+      veg_only: req.query.veg_only === 'true',
+      max_price: req.query.max_price ? Number(req.query.max_price) : undefined,
+      min_rating: req.query.min_rating ? Number(req.query.min_rating) : undefined,
+      max_eta_minutes: req.query.max_eta_minutes ? Number(req.query.max_eta_minutes) : undefined,
+      min_spice_level: req.query.min_spice_level ? Number(req.query.min_spice_level) : undefined,
+      include_closed: req.query.include_closed === 'true',
+      limit: req.query.limit ? Number(req.query.limit) : 40,
     });
-    res.json(data);
-  } catch (err) {
-    res.status(404).json({ error: err instanceof Error ? err.message : 'Restaurant not found' });
-  }
-});
+    res.json(results);
+  })
+);
+
+app.get(
+  '/api/restaurants/:id/menu',
+  asyncHandler(async (req, res) => {
+    const activeUser: UserProfile = (await getRequestUserOrGuestFallback(req)) ?? {
+      id: 'GUEST',
+      name: 'Guest',
+      email: 'guest@twiggy.local',
+      address: CITY_COORDS.Bengaluru.defaultAddress,
+      city: 'Bengaluru',
+      lat: CITY_COORDS.Bengaluru.lat,
+      lng: CITY_COORDS.Bengaluru.lng,
+      diet: 'nonveg',
+      allergens: [],
+      budget: 1000,
+      created_at: new Date().toISOString(),
+    };
+    try {
+      const data = getMenu(activeUser, {
+        restaurant_id: String(req.params.id),
+        include_unsafe: req.query.include_unsafe === 'true',
+      });
+      res.json(data);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Restaurant not found' });
+    }
+  })
+);
 
 // =========================================================================
 // Cart & Checkout (M2 + M5)
 // =========================================================================
-app.get('/api/cart', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json(buildCartSummary(req.user!));
-});
+app.get(
+  '/api/cart',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.json(await buildCartSummary(req.user!));
+  })
+);
 
-app.post('/api/cart/items', requireAuth, (req: AuthedRequest, res: Response) => {
-  const schema = z.object({
-    dish_id: z.string().min(1),
-    quantity: z.number().int().min(1).max(50).optional().default(1),
-    replace_cart: z.boolean().optional().default(false),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid dish payload' });
-    return;
-  }
-  try {
-    const result = addToCart(req.user!, parsed.data);
-    res.json(result);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const status = msg.startsWith('GUARDRAIL_BLOCKED:') ? 422 : 400;
-    res.status(status).json({ error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(), guardrail_blocked: status === 422 });
-  }
-});
+app.post(
+  '/api/cart/items',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      dish_id: z.string().min(1),
+      quantity: z.number().int().min(1).max(50).optional().default(1),
+      replace_cart: z.boolean().optional().default(false),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid dish payload' });
+      return;
+    }
+    try {
+      const result = await addToCart(req.user!, parsed.data);
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.startsWith('GUARDRAIL_BLOCKED:') ? 422 : 400;
+      res.status(status).json({
+        error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(),
+        guardrail_blocked: status === 422,
+      });
+    }
+  })
+);
 
-app.patch('/api/cart/items/:dishId', requireAuth, (req: AuthedRequest, res: Response) => {
-  const quantity = Number(req.body?.quantity);
-  if (!Number.isFinite(quantity)) {
-    res.status(400).json({ error: 'Numeric quantity required.' });
-    return;
-  }
-  try {
-    const cart = updateCartItemQuantity(req.user!, String(req.params.dishId), quantity);
-    res.json(cart);
-  } catch (err) {
-    res.status(404).json({ error: err instanceof Error ? err.message : 'Item not found' });
-  }
-});
+app.patch(
+  '/api/cart/items/:dishId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const quantity = Number(req.body?.quantity);
+    if (!Number.isFinite(quantity)) {
+      res.status(400).json({ error: 'Numeric quantity required.' });
+      return;
+    }
+    try {
+      const cart = await updateCartItemQuantity(req.user!, String(req.params.dishId), quantity);
+      res.json(cart);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Item not found' });
+    }
+  })
+);
 
-app.post('/api/cart/clear', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json(clearCart(req.user!));
-});
+app.post(
+  '/api/cart/clear',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.json(await clearCart(req.user!));
+  })
+);
 
-app.post('/api/cart/preview', requireAuth, (req: AuthedRequest, res: Response) => {
-  try {
-    const preview = previewOrder(req.user!);
-    res.json(preview);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(422).json({ error: msg.replace('GUARDRAIL_BLOCKED:', '').trim() });
-  }
-});
+app.post(
+  '/api/cart/preview',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      const preview = await previewOrder(req.user!);
+      res.json(preview);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(422).json({ error: msg.replace('GUARDRAIL_BLOCKED:', '').trim() });
+    }
+  })
+);
 
 // =========================================================================
 // Orders & Live SSE Simulator (M2 + G3)
@@ -435,181 +530,239 @@ app.get('/api/orders/stream', requireStreamAuth, (req: AuthedRequest, res: Respo
   });
 });
 
-app.get('/api/orders', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json({
-    orders: getUserOrders(req.user!.id),
-    preferences: getPreferenceMemory(req.user!),
-  });
-});
+app.get(
+  '/api/orders',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const [orders, preferences] = await Promise.all([
+      getUserOrdersWithProgress(req.user!.id),
+      getPreferenceMemory(req.user!),
+    ]);
+    res.json({ orders, preferences });
+  })
+);
 
-app.post('/api/orders', requireAuth, (req: AuthedRequest, res: Response) => {
-  const schema = z.object({
-    confirmation_id: z.string().min(1),
-    confirm_high_value: z.boolean().optional().default(false),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'A valid confirmation_id from preview_order is required.' });
-    return;
-  }
-  try {
-    const order = placeOrder(req.user!, parsed.data);
-    res.status(201).json({ order, cart: buildCartSummary(req.user!) });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(422).json({ error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(), guardrail_blocked: true });
-  }
-});
-
-app.get('/api/orders/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-  try {
-    res.json({ order: trackOrder(req.user!, String(req.params.id)) });
-  } catch (err) {
-    res.status(404).json({ error: err instanceof Error ? err.message : 'Order not found' });
-  }
-});
-
-app.post('/api/orders/:id/cancel', requireAuth, (req: AuthedRequest, res: Response) => {
-  try {
-    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
-    res.json({ order: cancelOrder(req.user!, String(req.params.id), reason) });
-  } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not cancel order' });
-  }
-});
-
-app.post('/api/orders/:id/advance', requireAuth, (req: AuthedRequest, res: Response) => {
-  try {
-    const owned = trackOrder(req.user!, String(req.params.id));
-    const next = advanceOrderStatus(owned.id);
-    res.json({ order: next });
-  } catch (err) {
-    res.status(404).json({ error: err instanceof Error ? err.message : 'Order not found' });
-  }
-});
-
-app.post('/api/orders/:id/reorder', requireAuth, (req: AuthedRequest, res: Response) => {
-  try {
-    const order = trackOrder(req.user!, String(req.params.id));
-    const validItems: typeof order.items = [];
-    const skipped: string[] = [];
-    for (const item of order.items) {
-      const dish = dishesById.get(item.dish_id);
-      const rest = dish ? restaurantsById.get(dish.restaurant_id) : undefined;
-      if (!dish || !rest) {
-        skipped.push(`${item.dish_name}: no longer available`);
-        continue;
-      }
-      if (!rest.is_open) {
-        skipped.push(`${item.dish_name}: Restaurant "${rest.name}" (${rest.id}) is currently closed and cannot take orders.`);
-        continue;
-      }
-      const safety = getDishSafetyReport(req.user!.diet, req.user!.allergens, dish);
-      if (!safety.safe) {
-        skipped.push(`${item.dish_name}: ${safety.reasons.join(' ')}`);
-        continue;
-      }
-      validItems.push(item);
-    }
-    if (validItems.length === 0) {
-      res.status(422).json({
-        error: `None of the items in order ${order.id} can be reordered under your current profile or open hours.`,
-        skipped,
-        guardrail_blocked: true,
-      });
+app.post(
+  '/api/orders',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      confirmation_id: z.string().min(1),
+      confirm_high_value: z.boolean().optional().default(false),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A valid confirmation_id from preview_order is required.' });
       return;
     }
-    clearCart(req.user!);
-    for (const item of validItems) {
-      addToCart(req.user!, { dish_id: item.dish_id, quantity: item.quantity, replace_cart: false });
+    try {
+      const order = await placeOrder(req.user!, parsed.data);
+      res.status(201).json({ order, cart: await buildCartSummary(req.user!) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(422).json({
+        error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(),
+        guardrail_blocked: true,
+      });
     }
-    const cart = buildCartSummary(req.user!);
-    res.json({ cart, skipped });
-  } catch (err) {
-    res.status(404).json({ error: err instanceof Error ? err.message : 'Order not found' });
-  }
-});
+  })
+);
+
+app.get(
+  '/api/orders/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      res.json({ order: await trackOrder(req.user!, String(req.params.id)) });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Order not found' });
+    }
+  })
+);
+
+app.post(
+  '/api/orders/:id/cancel',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      res.json({ order: await cancelOrder(req.user!, String(req.params.id), reason) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not cancel order' });
+    }
+  })
+);
+
+app.post(
+  '/api/orders/:id/advance',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      const owned = await trackOrder(req.user!, String(req.params.id));
+      const next = await advanceOrderStatus(owned.id);
+      res.json({ order: next });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Order not found' });
+    }
+  })
+);
+
+app.post(
+  '/api/orders/:id/reorder',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      const order = await trackOrder(req.user!, String(req.params.id));
+      const validItems: typeof order.items = [];
+      const skipped: string[] = [];
+      for (const item of order.items) {
+        const dish = dishesById.get(item.dish_id);
+        const rest = dish ? restaurantsById.get(dish.restaurant_id) : undefined;
+        if (!dish || !rest) {
+          skipped.push(`${item.dish_name}: no longer available`);
+          continue;
+        }
+        if (!rest.is_open) {
+          skipped.push(
+            `${item.dish_name}: Restaurant "${rest.name}" (${rest.id}) is currently closed and cannot take orders.`
+          );
+          continue;
+        }
+        const safety = getDishSafetyReport(req.user!.diet, req.user!.allergens, dish);
+        if (!safety.safe) {
+          skipped.push(`${item.dish_name}: ${safety.reasons.join(' ')}`);
+          continue;
+        }
+        validItems.push(item);
+      }
+      if (validItems.length === 0) {
+        res.status(422).json({
+          error: `None of the items in order ${order.id} can be reordered under your current profile or open hours.`,
+          skipped,
+          guardrail_blocked: true,
+        });
+        return;
+      }
+      await clearCart(req.user!);
+      for (const item of validItems) {
+        await addToCart(req.user!, { dish_id: item.dish_id, quantity: item.quantity, replace_cart: false });
+      }
+      const cart = await buildCartSummary(req.user!);
+      res.json({ cart, skipped });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Order not found' });
+    }
+  })
+);
 
 // =========================================================================
 // Collaborative Group Orders (Bonus)
 // =========================================================================
-app.get('/api/group-orders', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json({ rooms: listHostGroupOrders(req.user!.id) });
-});
+app.get(
+  '/api/group-orders',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.json({ rooms: await listHostGroupOrders(req.user!.id) });
+  })
+);
 
-app.post('/api/group-orders', requireAuth, (req: AuthedRequest, res: Response) => {
-  const restaurantId = typeof req.body?.restaurant_id === 'string' ? req.body.restaurant_id : '';
-  if (!restaurantId) {
-    res.status(400).json({ error: 'restaurant_id is required.' });
-    return;
-  }
-  try {
-    const room = createGroupOrderRoom(req.user!, restaurantId);
-    res.status(201).json({ room });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(msg.startsWith('GUARDRAIL_BLOCKED:') ? 422 : 400).json({
-      error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(),
-    });
-  }
-});
+app.post(
+  '/api/group-orders',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const restaurantId = typeof req.body?.restaurant_id === 'string' ? req.body.restaurant_id : '';
+    if (!restaurantId) {
+      res.status(400).json({ error: 'restaurant_id is required.' });
+      return;
+    }
+    try {
+      const room = await createGroupOrderRoom(req.user!, restaurantId);
+      res.status(201).json({ room });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.startsWith('GUARDRAIL_BLOCKED:') ? 422 : 400).json({
+        error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(),
+      });
+    }
+  })
+);
 
-app.get('/api/group-orders/:code', requireAuth, (req: AuthedRequest, res: Response) => {
-  const room = getGroupOrder(String(req.params.code).toUpperCase().trim());
-  if (!room) {
-    res.status(404).json({ error: 'Group order room not found.' });
-    return;
-  }
-  res.json({ room });
-});
-
-app.post('/api/group-orders/:code/items', requireAuth, (req: AuthedRequest, res: Response) => {
-  const schema = z.object({
-    participant_name: z.string().min(1).max(48),
-    dish_id: z.string().min(1),
-    quantity: z.number().int().min(1).max(20).optional().default(1),
-    diet: z.string().optional(),
-    allergens: z.array(z.string()).optional(),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'participant_name and dish_id are required.' });
-    return;
-  }
-  try {
-    const room = addItemToGroupOrder(String(req.params.code), parsed.data, req.user!);
-    res.status(201).json({ room });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(msg.startsWith('GUARDRAIL_BLOCKED:') ? 422 : 400).json({
-      error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(),
-    });
-  }
-});
-
-app.delete('/api/group-orders/:code/items/:itemId', requireAuth, (req: AuthedRequest, res: Response) => {
-  try {
-    const room = removeItemFromGroupOrder(String(req.params.code), String(req.params.itemId), req.user!);
+app.get(
+  '/api/group-orders/:code',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const room = await getGroupOrder(String(req.params.code).toUpperCase().trim());
+    if (!room) {
+      res.status(404).json({ error: 'Group order room not found.' });
+      return;
+    }
     res.json({ room });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Could not remove item';
-    res.status(msg.startsWith('FORBIDDEN:') ? 403 : 400).json({
-      error: msg.replace('FORBIDDEN:', '').trim(),
-    });
-  }
-});
+  })
+);
 
-app.post('/api/group-orders/:code/checkout', requireAuth, (req: AuthedRequest, res: Response) => {
-  try {
-    const result = importGroupOrderToHostCart(req.user!, String(req.params.code));
-    res.json(result);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(msg.startsWith('GUARDRAIL_BLOCKED:') ? 422 : 400).json({
-      error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(),
+app.post(
+  '/api/group-orders/:code/items',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      participant_name: z.string().min(1).max(48),
+      dish_id: z.string().min(1),
+      quantity: z.number().int().min(1).max(20).optional().default(1),
+      diet: z.string().optional(),
+      allergens: z.array(z.string()).optional(),
     });
-  }
-});
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'participant_name and dish_id are required.' });
+      return;
+    }
+    try {
+      const room = await addItemToGroupOrder(String(req.params.code), parsed.data, req.user!);
+      res.status(201).json({ room });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.startsWith('GUARDRAIL_BLOCKED:') ? 422 : 400).json({
+        error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(),
+      });
+    }
+  })
+);
+
+app.delete(
+  '/api/group-orders/:code/items/:itemId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      const room = await removeItemFromGroupOrder(
+        String(req.params.code),
+        String(req.params.itemId),
+        req.user!
+      );
+      res.json({ room });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not remove item';
+      res.status(msg.startsWith('FORBIDDEN:') ? 403 : 400).json({
+        error: msg.replace('FORBIDDEN:', '').trim(),
+      });
+    }
+  })
+);
+
+app.post(
+  '/api/group-orders/:code/checkout',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      const result = await importGroupOrderToHostCart(req.user!, String(req.params.code));
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.startsWith('GUARDRAIL_BLOCKED:') ? 422 : 400).json({
+        error: msg.replace('GUARDRAIL_BLOCKED:', '').trim(),
+      });
+    }
+  })
+);
 
 app.get('/api/group-orders/:code/stream', requireStreamAuth, (req: AuthedRequest, res: Response) => {
   const code = String(req.params.code).toUpperCase().trim();
@@ -636,9 +789,10 @@ app.get('/api/dataset/stats', (_req: Request, res: Response) => {
   res.json(buildDatasetStats());
 });
 
-app.get('/api/suggestions', async (req: AuthedRequest, res: Response) => {
-  try {
-    const user = getRequestUserOrGuestFallback(req);
+app.get(
+  '/api/suggestions',
+  asyncHandler(async (req, res) => {
+    const user = await getRequestUserOrGuestFallback(req);
     const city =
       typeof req.query.city === 'string' && req.query.city
         ? req.query.city
@@ -658,97 +812,110 @@ app.get('/api/suggestions', async (req: AuthedRequest, res: Response) => {
       timeSlotOverride,
     });
     res.json(ctx);
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load suggestions' });
-  }
-});
+  })
+);
 
-app.post('/api/evals/guardrails', async (_req: Request, res: Response) => {
-  const port = Number(process.env.PORT ?? 3000);
-  const report = await runGuardrailSelfTest(`http://127.0.0.1:${port}`);
-  res.json(report);
-});
+app.post(
+  '/api/evals/guardrails',
+  asyncHandler(async (req, res) => {
+    const port = Number(process.env.PORT ?? 3000);
+    const baseUrl = process.env.VERCEL ? getRequestOrigin(req) : `http://127.0.0.1:${port}`;
+    const report = await runGuardrailSelfTest(baseUrl);
+    res.json(report);
+  })
+);
 
 // =========================================================================
 // Genie Streaming Chat Agent (M4 + G1 + G2)
 // =========================================================================
-app.get('/api/chat/history', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json({
-    messages: getUserChat(req.user!.id),
-    preferences: getPreferenceMemory(req.user!),
-  });
-});
+app.get(
+  '/api/chat/history',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const [messages, preferences] = await Promise.all([
+      getUserChat(req.user!.id),
+      getPreferenceMemory(req.user!),
+    ]);
+    res.json({ messages, preferences });
+  })
+);
 
-app.delete('/api/chat/history', requireAuth, (req: AuthedRequest, res: Response) => {
-  clearUserChat(req.user!.id);
-  res.json({ ok: true });
-});
+app.delete(
+  '/api/chat/history',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await clearUserChat(req.user!.id);
+    res.json({ ok: true });
+  })
+);
 
-app.post('/api/chat', requireAuth, async (req: AuthedRequest, res: Response) => {
-  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-  if (!message) {
-    res.status(400).json({ error: 'Message text is required.' });
-    return;
-  }
+app.post(
+  '/api/chat',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message) {
+      res.status(400).json({ error: 'Message text is required.' });
+      return;
+    }
 
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
 
-  const send = (event: string, data: unknown) => {
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
+    const send = (event: string, data: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
 
-  const weatherContext =
-    req.body?.weatherContext && typeof req.body.weatherContext === 'object'
-      ? {
-          condition: typeof req.body.weatherContext.condition === 'string' ? req.body.weatherContext.condition : undefined,
-          label: typeof req.body.weatherContext.label === 'string' ? req.body.weatherContext.label : undefined,
-          temperature_c: typeof req.body.weatherContext.temperature_c === 'number' ? req.body.weatherContext.temperature_c : undefined,
-          time_slot: typeof req.body.weatherContext.time_slot === 'string' ? req.body.weatherContext.time_slot : undefined,
-        }
-      : undefined;
+    const weatherContext =
+      req.body?.weatherContext && typeof req.body.weatherContext === 'object'
+        ? {
+            condition: typeof req.body.weatherContext.condition === 'string' ? req.body.weatherContext.condition : undefined,
+            label: typeof req.body.weatherContext.label === 'string' ? req.body.weatherContext.label : undefined,
+            temperature_c: typeof req.body.weatherContext.temperature_c === 'number' ? req.body.weatherContext.temperature_c : undefined,
+            time_slot: typeof req.body.weatherContext.time_slot === 'string' ? req.body.weatherContext.time_slot : undefined,
+          }
+        : undefined;
 
-  try {
-    const result = await runGenieTurn(req.user!, message, {
-      persistChat: true,
-      useSessionChaining: true,
-      weatherContext,
-      callbacks: {
-        onToolStart: (info) => send('tool_start', info),
-        onToolResult: (trace) => send('tool_result', trace),
-        onCartUpdated: (cart) => send('cart_updated', cart),
-        onOrderUpdated: (order) => send('order_updated', order),
-        onPreviewReady: (preview) => send('preview_ready', preview),
-        onTextDelta: (delta) => send('text_delta', { delta }),
-      },
-    });
-    send('done', {
-      reply: result.replyText,
-      tool_traces: result.toolTraces,
-      preview: result.preview,
-      placed_order: result.placedOrder,
-      cart: result.cart,
-      latency_ms: result.latencyMs,
-      est_cost_usd: result.estCostUsd,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Genie encountered an error.';
-    console.error('[chat] Agent error:', msg);
-    send('error', { error: msg });
-  } finally {
-    res.end();
-  }
-});
+    try {
+      const result = await runGenieTurn(req.user!, message, {
+        persistChat: true,
+        useSessionChaining: true,
+        weatherContext,
+        callbacks: {
+          onToolStart: (info) => send('tool_start', info),
+          onToolResult: (trace) => send('tool_result', trace),
+          onCartUpdated: (cart) => send('cart_updated', cart),
+          onOrderUpdated: (order) => send('order_updated', order),
+          onPreviewReady: (preview) => send('preview_ready', preview),
+          onTextDelta: (delta) => send('text_delta', { delta }),
+        },
+      });
+      send('done', {
+        reply: result.replyText,
+        tool_traces: result.toolTraces,
+        preview: result.preview,
+        placed_order: result.placedOrder,
+        cart: result.cart,
+        latency_ms: result.latencyMs,
+        est_cost_usd: result.estCostUsd,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Genie encountered an error.';
+      console.error('[chat] Agent error:', msg);
+      send('error', { error: msg });
+    } finally {
+      res.end();
+    }
+  })
+);
 
 // =========================================================================
 // MCP Docs & Eval Suite (M3 + M6)
 // =========================================================================
 app.get('/api/mcp/info', requireAuth, (req: AuthedRequest, res: Response) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-  const baseUrl = process.env.APP_URL?.startsWith('http') ? process.env.APP_URL.replace(/\/$/, '') : `${proto}://${host}`;
+  const baseUrl = getBaseUrl(req);
   res.json({
     endpoint: `${baseUrl}/mcp`,
     eval_token_endpoint: `${baseUrl}/api/eval/token`,
@@ -759,67 +926,86 @@ app.get('/api/mcp/info', requireAuth, (req: AuthedRequest, res: Response) => {
   });
 });
 
-app.get('/api/evals/latest', (_req: Request, res: Response) => {
-  res.json({
-    latest: getLatestEvalRun(),
-    history: getEvalRuns().map((r) => ({
-      id: r.id,
-      started_at: r.started_at,
-      total_intents: r.total_intents,
-      passed_count: r.passed_count,
-      task_success_rate: r.task_success_rate,
-      constraint_violation_count: r.constraint_violation_count,
-      avg_tool_calls: r.avg_tool_calls,
-      avg_latency_ms: r.avg_latency_ms,
-      total_est_cost_usd: r.total_est_cost_usd,
-    })),
-    total_available_intents: sampleIntents.length,
+app.get(
+  '/api/evals/latest',
+  asyncHandler(async (_req, res) => {
+    const [latest, runs] = await Promise.all([getLatestEvalRun(), getEvalRuns()]);
+    res.json({
+      latest,
+      history: runs.map((r) => ({
+        id: r.id,
+        started_at: r.started_at,
+        total_intents: r.total_intents,
+        passed_count: r.passed_count,
+        task_success_rate: r.task_success_rate,
+        constraint_violation_count: r.constraint_violation_count,
+        avg_tool_calls: r.avg_tool_calls,
+        avg_latency_ms: r.avg_latency_ms,
+        total_est_cost_usd: r.total_est_cost_usd,
+      })),
+      total_available_intents: sampleIntents.length,
+    });
+  })
+);
+
+let evalRunning = false;
+app.post(
+  '/api/evals/run',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    if (evalRunning) {
+      res.status(409).json({ error: 'An evaluation run is already in progress.' });
+      return;
+    }
+    const limit = Math.min(40, Math.max(5, Number(req.body?.limit ?? 25)));
+    evalRunning = true;
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const send = (event: string, data: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    try {
+      const summary = await runEvalSuite({
+        limit,
+        concurrency: 2,
+        onProgress: (completed, total, latest) => {
+          send('progress', { completed, total, latest });
+        },
+      });
+      send('complete', summary);
+    } catch (err) {
+      send('error', { error: err instanceof Error ? err.message : 'Eval run failed' });
+    } finally {
+      evalRunning = false;
+      res.end();
+    }
+  })
+);
+
+// Central Express error handler for rejected async route promises
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('[server] Unhandled error:', err);
+  if (res.headersSent) return;
+  res.status(500).json({
+    error: err instanceof Error ? err.message : 'Internal server error',
   });
 });
 
-let evalRunning = false;
-app.post('/api/evals/run', requireAuth, async (req: AuthedRequest, res: Response) => {
-  if (evalRunning) {
-    res.status(409).json({ error: 'An evaluation run is already in progress.' });
-    return;
-  }
-  const limit = Math.min(40, Math.max(5, Number(req.body?.limit ?? 25)));
-  evalRunning = true;
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  const send = (event: string, data: unknown) => {
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
-  try {
-    const summary = await runEvalSuite({
-      limit,
-      concurrency: 2,
-      onProgress: (completed, total, latest) => {
-        send('progress', { completed, total, latest });
-      },
-    });
-    send('complete', summary);
-  } catch (err) {
-    send('error', { error: err instanceof Error ? err.message : 'Eval run failed' });
-  } finally {
-    evalRunning = false;
-    res.end();
-  }
-});
-
 // =========================================================================
-// Frontend Hosting (Vite dev middleware in dev, dist/ static in production)
+// Frontend Hosting (Vite dev middleware in dev, dist/ static in Node prod;
+// Vercel serves dist/ statically and invokes the exported Express app)
 // =========================================================================
 async function bootstrap() {
   const isProd = process.env.NODE_ENV === 'production';
   const port = Number(process.env.PORT ?? 3000);
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -839,11 +1025,17 @@ async function bootstrap() {
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`[twiggy-genie] Listening on http://0.0.0.0:${port} (${isProd ? 'production' : 'development'})`);
+    console.log(
+      `[twiggy-genie] Listening on http://0.0.0.0:${port} (${isProd ? 'production' : 'development'}, storage=${isUsingPostgres() ? 'postgres' : 'json'})`
+    );
   });
 }
 
-bootstrap().catch((err) => {
-  console.error('[twiggy-genie] Boot failed:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  bootstrap().catch((err) => {
+    console.error('[twiggy-genie] Boot failed:', err);
+    process.exit(1);
+  });
+}
+
+export default app;
