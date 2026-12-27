@@ -4,7 +4,9 @@
 
 Twiggy Genie pairs a full Indian food delivery backend (**120 restaurants**, **3,000 dishes**, **6 cities**) with an authenticated remote **Model Context Protocol (MCP)** server at `/mcp`, deterministic code-level safety guardrails, a multi-turn **Gemini** ordering agent with voice and weather intelligence, and an end-to-end evaluation suite.
 
-> **Key numbers:** `120` restaurants (`111` open, `9` closed) · `3,000` dishes · `40` eval intents · `8` quarantined prompt-injection menus · `9` typed MCP tools (all 8 required + `update_cart_item`) · `10/10` deterministic guardrail checks passing
+> **Live app:** https://twiggy-genie-seven-vert.vercel.app  
+> **Remote MCP:** `https://twiggy-genie-seven-vert.vercel.app/mcp` · **Eval token:** `POST https://twiggy-genie-seven-vert.vercel.app/api/eval/token` · **Health:** `https://twiggy-genie-seven-vert.vercel.app/api/health`  
+> **Key numbers:** `120` restaurants (`111` open, `9` closed) · `3,000` dishes · `40` eval intents · `8` quarantined prompt-injection menus · `9` typed MCP tools (all 8 required + `update_cart_item`) · `10/10` deterministic guardrail checks passing · `24/25` (`96%`) eval pass rate (`0` violations)
 
 ---
 
@@ -146,7 +148,7 @@ Copy `.env.example` to `.env`:
 Automated tests and external MCP clients can provision a fresh, isolated user account with any dietary profile and receive a Bearer token immediately:
 
 ```bash
-curl -X POST http://localhost:3000/api/eval/token \
+curl -X POST https://twiggy-genie-seven-vert.vercel.app/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{
     "diet": "veg",
@@ -193,7 +195,7 @@ curl -X POST http://localhost:3000/api/eval/token \
 List all registered tools:
 
 ```bash
-curl -X POST http://localhost:3000/mcp \
+curl -X POST https://twiggy-genie-seven-vert.vercel.app/mcp \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
@@ -208,7 +210,7 @@ curl -X POST http://localhost:3000/mcp \
 Invoke a tool (`search_restaurants`):
 
 ```bash
-curl -X POST http://localhost:3000/mcp \
+curl -X POST https://twiggy-genie-seven-vert.vercel.app/mcp \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
@@ -242,7 +244,7 @@ You can copy pre-filled configs for your active session token directly from the 
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "http://localhost:3000/mcp",
+      "url": "https://twiggy-genie-seven-vert.vercel.app/mcp",
       "headers": {
         "Authorization": "Bearer <token>"
       }
@@ -251,14 +253,14 @@ You can copy pre-filled configs for your active session token directly from the 
 }
 ```
 
-*(Replace `http://localhost:3000` with your deployed `APP_URL` when connecting remotely.)*
+*(When running locally, replace `https://twiggy-genie-seven-vert.vercel.app` with `http://localhost:3000`.)*
 
 ### MCP Inspector (CLI)
 
 ```bash
 npx @modelcontextprotocol/inspector \
   --transport http \
-  --server-url http://localhost:3000/mcp \
+  --server-url https://twiggy-genie-seven-vert.vercel.app/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
@@ -318,7 +320,7 @@ Safety rules are enforced deterministically inside `server/guardrails.ts` and `s
 
 Runs 10 real end-to-end policy checks against live `/mcp` and Commerce functions with zero LLM calls:
 
-- **Result:** **`10/10` passed (`62 ms`)**
+- **Result:** **`10/10` passed (`1526 ms` on live Vercel + Neon Postgres)**
 - Checks covered:
   1. `auth` — Unauthenticated `/mcp` rejected with HTTP `401`
   2. `closed` — Closed restaurant (`R013`) rejects orders
